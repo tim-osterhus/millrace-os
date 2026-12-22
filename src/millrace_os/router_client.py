@@ -7,6 +7,7 @@ import hashlib
 import importlib
 import json
 import re
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
 __all__ = ["RouterClient", "RouterUnavailable", "request_digest"]
@@ -83,6 +84,19 @@ class RouterClient:
             if isinstance(exc, catalog.CatalogError):
                 raise RouterUnavailable("catalog_" + exc.code, 409) from exc
             raise
+
+    def supports_guarded_accept(self):
+        """Require the public router and a release with the v2 ordering field."""
+        try:
+            control = self._control()
+            release = re.fullmatch(r"0\.23\.(0|[1-9][0-9]*)", version("millrace-ai"))
+        except (RouterUnavailable, PackageNotFoundError):
+            return False
+        return (
+            release is not None
+            and int(release[1]) >= 3
+            and callable(getattr(control, "execute_request", None))
+        )
 
     def list_instances(self, home):
         return self._invoke(home, "list_instances")

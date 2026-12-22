@@ -189,7 +189,7 @@ FIELDS = {
             "base_state_version",
             "request_id",
         },
-        set(),
+        {"continue_after_apply"},
         {
             "home": "main",
             "draft_id": C,
@@ -390,8 +390,12 @@ def test_v2_framing_constants_follow_the_n11_amended_equations() -> None:
 
 
 def test_bundle_has_exactly_the_eleven_tools() -> None:
+    from importlib.resources import files
+
     bundle = mc.schema_bundle_v2()
     assert bundle == mc.schema_bundle_v2()  # deterministic
+    packaged = files("millrace_os").joinpath("schemas", "mcp-tools-v2.json")
+    assert packaged.read_text() == json.dumps(bundle, sort_keys=True, indent=2) + "\n"
     names = [tool["name"] for tool in bundle["tools"]]
     assert names == [
         "millrace_v2_" + name
@@ -443,10 +447,13 @@ def test_every_alternative_declares_exactly_its_g0_fields() -> None:
                 alternative,
             )
             assert model["additionalProperties"] is False
-            # Omission is meaningful: no property advertises a default value.
             properties = model["properties"].items()
             hints = [key for key, prop in properties if "default" in prop]
-            assert hints == [], (tool, alternative)
+            if (tool, alternative) == ("draft", "apply"):
+                assert hints == ["continue_after_apply"]
+                assert model["properties"]["continue_after_apply"]["default"] is False
+            else:
+                assert hints == [], (tool, alternative)
     assert len([key for key in FIELDS if key[0] == "presentation"]) == 15
     for tool, (required, _) in SINGLE.items():
         document = schema(tool)
@@ -505,6 +512,11 @@ def test_optional_fields_round_trip_without_coercion() -> None:
     refuses("outputs", arguments("outputs", "read") | {"output_id": "Report"})
     refuses("draft", arguments("draft", "apply") | {"base_state_version": 0})
     refuses("draft", arguments("draft", "apply") | {"base_state_version": True})
+    apply = arguments("draft", "apply")
+    for invalid in (None, "true", 1):
+        refuses("draft", apply | {"continue_after_apply": invalid})
+    repair = arguments("draft", "repair_publication")
+    refuses("draft", repair | {"continue_after_apply": True})
     refuses("draft", arguments("draft", "create") | {"files": [FILE] * 257})
 
 
@@ -819,6 +831,9 @@ def test_each_alternative_sends_exactly_its_route(bridge_config) -> None:
     samples = [(tool, alt, arguments(tool, alt)) for tool, alt in EXPECTED_ROUTES
                if alt is not None]
     samples += [(tool, None, copy.deepcopy(SINGLE[tool][1])) for tool in SINGLE]
+    samples.append(
+        ("draft", "apply", arguments("draft", "apply") | {"continue_after_apply": True})
+    )
     for tool, alternative, values in samples:
         sent = []
 

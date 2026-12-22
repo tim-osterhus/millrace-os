@@ -1099,17 +1099,33 @@ def configure_router_api(app, service, local):
             home, request, operation=callback, bypass_guard=True
         )
         observation = await wait_owned(call)
-        if call.error:
-            return JSONResponse(call.error.model_dump(), status_code=call.error_status)
         if call.done.is_set():
+            if call.error:
+                return JSONResponse(
+                    call.error.model_dump(), status_code=call.error_status
+                )
             result = (
                 call.result.model_dump()
                 if hasattr(call.result, "model_dump")
                 else call.result
             )
-            return local_read(home, result)
+            read = local_read(home, result)
+            if operation == "draft_apply" and (
+                continuation := result.get("continuation")
+            ):
+                read.observed_at = continuation["observed_at"]
+            return read
+        pending = {"observation": observation.model_dump()}
+        if operation == "draft_apply" and body["continue_after_apply"]:
+            pending["continuation"] = {
+                "status": "uncertain",
+                "reason": "apply_call_pending",
+                "accept_request_id": None,
+                "next_step": "Observe this local call and the exact publication.",
+                "observed_at": observation.observed_at,
+            }
         return JSONResponse(
-            local_read(home, {"observation": observation.model_dump()}).model_dump(),
+            local_read(home, pending).model_dump(),
             status_code=202,
         )
 
@@ -1357,8 +1373,18 @@ def configure_router_api(app, service, local):
     async def router_local_call(request_id: CallId, home: Identifier):
         snapshot = service.router_workers.local_call(home, request_id)
         active = snapshot["phase"] in {"admission_pending", "call_active"}
+        continuation = (
+            (snapshot["result"] or {}).get("continuation")
+            if snapshot["operation"] == "draft_apply"
+            else None
+        )
+        observed_at = (
+            continuation["observed_at"]
+            if continuation
+            else datetime.now(UTC).isoformat()
+        )
         return bounded(
-            RouterLocalCall(observed_at=datetime.now(UTC).isoformat(), **snapshot),
+            RouterLocalCall(observed_at=observed_at, **snapshot),
             status_code=202 if active else 200,
         )
 
@@ -1637,7 +1663,7 @@ def configure_router_api(app, service, local):
         return await local_call(
             body.home,
             "draft_apply",
-            body.model_dump(),
+            {**body.model_dump(), "draft_id": draft_id},
             lambda: service.workflow_drafts.apply(
                 body.home,
                 draft_id,
@@ -1645,6 +1671,7 @@ def configure_router_api(app, service, local):
                 body.run_id,
                 body.base_state_version,
                 body.request_id,
+                continue_after_apply=body.continue_after_apply,
             ),
             instance_id=body.instance_id,
             run_id=body.run_id,

@@ -12,11 +12,12 @@ import re
 import threading
 import time
 import uuid
+from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 
-from .contracts import DraftFile, DraftRead, strict_json
+from .contracts import DraftApplyInput, DraftFile, DraftRead, strict_json
 from .paths import ensure_directory, open_new_file, validate_file_target
-from .router_client import RouterUnavailable
+from .router_client import RouterUnavailable, request_digest
 
 __all__ = ["WorkflowDrafts"]
 
@@ -47,6 +48,7 @@ COMPLETED = (
 )
 FILE_READ_LIMIT = 1048576  # base64 characters of one draft-file read
 FILE_READ_BYTES = 3 * (FILE_READ_LIMIT // 4)  # the raw bytes that encode within it
+APPLY_FORMAT = "millrace-os-apply-intent/v1"
 
 
 def _name(raw):
@@ -140,9 +142,38 @@ def _read_at_most(path, limit):
 
 
 def _json(path, value):
-    _write(
-        path,
-        (json.dumps(value, sort_keys=True, indent=2, allow_nan=False) + "\n").encode(),
+    _write(path, _json_bytes(value))
+
+
+def _json_bytes(value):
+    return (
+        json.dumps(value, sort_keys=True, indent=2, allow_nan=False) + "\n"
+    ).encode()
+
+
+def _sync_directory(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _receipt_matches(receipt, request):
+    return isinstance(receipt, dict) and (
+        receipt.get("request_digest") == request_digest(request)
+        and all(
+            key in receipt and receipt[key] == request[key]
+            for key in ("request_id", "operation", "instance_id", "run_id", "plane_id")
+        )
+    )
+
+
+def _public_record(record):
+    return (
+        {key: value for key, value in record.items() if key != "frozen_token"}
+        if record is not None
+        else None
     )
 
 
@@ -373,8 +404,6 @@ class WorkflowDrafts:
         }
 
     def _exact_receipt(self, home, request):
-        from .router_client import request_digest
-
         result = self.client.receipt(
             home,
             request["request_id"],
@@ -386,10 +415,7 @@ class WorkflowDrafts:
             # A known queued receipt is observed rather than replayed.
             result = self.client.execute_request(home, request)
         while True:
-            if (
-                result.get("request_digest") != request_digest(request)
-                or result.get("request_id") != request["request_id"]
-            ):
+            if not _receipt_matches(result, request):
                 raise RouterUnavailable("publication_receipt_mismatch", 409)
             if result.get("status") != "queued":
                 return result
@@ -454,18 +480,208 @@ class WorkflowDrafts:
         )
         return self.client.inspect_run(home, instance_id, run_id)
 
+    def _intent_path(self, home, request_id):
+        self._folder(request_id)
+        return (
+            self.client.state_home(home)
+            / "os-client"
+            / "apply-requests"
+            / (request_id + ".json")
+        )
+
+    def _check_apply_target(self, record, intent):
+        if any(
+            record[key] != intent[key]
+            for key in intent
+            if key not in {"continue_after_apply", "state_home"}
+        ):
+            raise RouterUnavailable("request_id_reused", 409)
+
+    def _read_apply(self, home, request_id):
+        try:
+            path, exists = validate_file_target(self._intent_path(home, request_id))
+            if not exists:
+                return None
+            saved = strict_json(path.read_bytes())
+            intent = saved["intent"]
+            body = {
+                key: value
+                for key, value in intent.items()
+                if key not in {"draft_id", "state_home"}
+            }
+            if (
+                set(saved)
+                != {"format", "intent", "staged", "accept", "reason", "sha256"}
+                or saved["format"] != APPLY_FORMAT
+                or saved["sha256"]
+                != request_digest(
+                    {key: value for key, value in saved.items() if key != "sha256"}
+                )
+                or DraftApplyInput.model_validate(body).model_dump() != body
+                or intent["request_id"] != request_id
+                or intent["state_home"] != str(self.client.state_home(home).resolve())
+                or not isinstance(saved["reason"], str)
+                or not saved["reason"]
+            ):
+                raise ValueError
+            self._folder(intent["draft_id"])
+            staged = saved["staged"]
+            if staged is not None:
+                self._completed_marker(staged, intent["home"], intent["instance_id"])
+                self._check_apply_target(staged, intent)
+            request = saved["accept"]
+            if request is not None:
+                if not intent["continue_after_apply"] or staged is None:
+                    raise ValueError
+                self._folder(request["request_id"])
+                submit = staged["submit_request"]
+                receipt = staged["receipts"][-1]
+                if (
+                    not _receipt_matches(receipt, submit)
+                    or request
+                    != self._accept_request(
+                        staged, request["request_id"], receipt["state_version"]
+                    )
+                    or request["request_id"]
+                    in {submit["request_id"], staged["pause_request"]["request_id"]}
+                ):
+                    raise ValueError
+            return saved
+        except (
+            OSError,
+            ValueError,
+            TypeError,
+            KeyError,
+            IndexError,
+            RouterUnavailable,
+        ) as exc:
+            raise RouterUnavailable("publication_evidence_invalid", 409) from exc
+
+    def _save_apply(self, saved, *, create=False):
+        intent = saved["intent"]
+        path = self._intent_path(intent["home"], intent["request_id"])
+        saved.pop("sha256", None)
+        saved["sha256"] = request_digest(saved)
+        if not create:
+            _json(path, saved)
+            _sync_directory(path.parent)
+            return
+
+        ensure_directory(path.parent)
+        temporary = path.with_name(".claim-" + uuid.uuid4().hex)
+        try:
+            _write(temporary, _json_bytes(saved))
+            # Publish the full intent atomically without replacing another claim.
+            validate_file_target(path)
+            os.link(temporary, path, follow_symlinks=False)
+            for directory in (
+                path.parent,
+                path.parent.parent,
+                path.parent.parent.parent,
+            ):
+                _sync_directory(directory)
+        except FileExistsError as exc:
+            raise RouterUnavailable("request_id_reused", 409) from exc
+        finally:
+            temporary.unlink(missing_ok=True)
+
+    def _checked_run(self, home, instance_id, run_id):
+        run = self.client.inspect_run(home, instance_id, run_id)
+        if (run.get("instance_id"), run.get("id")) != (instance_id, run_id):
+            raise RouterUnavailable("observation_target_mismatch", 409)
+        return run
+
+    def _reobserve_apply(self, intent, saved):
+        if saved["intent"] != intent:
+            raise RouterUnavailable("request_id_reused", 409)
+        if intent["continue_after_apply"]:
+            return self._observe_apply(saved)
+        if saved["staged"] is not None:
+            return saved["staged"]
+        raise RouterUnavailable("publication_incomplete", 409)
+
     def apply(
-        self, home, draft_id, instance_id, run_id, base_state_version, request_id
+        self,
+        home,
+        draft_id,
+        instance_id,
+        run_id,
+        base_state_version,
+        request_id,
+        *,
+        continue_after_apply=False,
     ):
+        intent = {
+            "home": home,
+            "state_home": str(self.client.state_home(home).resolve()),
+            "draft_id": draft_id,
+            "instance_id": instance_id,
+            "run_id": run_id,
+            "base_state_version": base_state_version,
+            "request_id": request_id,
+            "continue_after_apply": continue_after_apply,
+        }
+        saved = self._read_apply(home, request_id)
+        if saved is not None:
+            return self._reobserve_apply(intent, saved)
         release = self.acquire(home, instance_id)
         try:
-            before = self.client.inspect_run(home, instance_id, run_id)
+            saved = self._read_apply(home, request_id)
+            if saved is not None:
+                return self._reobserve_apply(intent, saved)
+            _, prior = self._publication_records(home, instance_id, request_id)
+            if prior is not None:
+                self._check_apply_target(prior, intent)
+                if continue_after_apply:
+                    raise RouterUnavailable("request_id_reused", 409)
+                return prior
+            before = self._checked_run(home, instance_id, run_id)
+            if any(r["request_id"] == request_id for r in before["controls"]) or (
+                self.client.receipt(home, request_id, instance_id=instance_id)
+                is not None
+            ):
+                raise RouterUnavailable("request_id_reused", 409)
             if before["state_version"] != base_state_version:
                 raise RouterUnavailable("stale_state_version", 409)
             if before["status"] in TERMINAL:
                 raise RouterUnavailable("publication_terminal_run", 409)
+            reason = self._preflight(before) if continue_after_apply else None
+            if (
+                continue_after_apply
+                and reason != "guarded_accept_unavailable"
+                and (
+                    self.client.receipt(
+                        home, request_id, instance_id=instance_id, bounded=True
+                    )
+                    is not None
+                )
+            ):
+                raise RouterUnavailable("request_id_reused", 409)
             with self._lock:
                 self._metadata(home, draft_id)
+            saved = {
+                "format": APPLY_FORMAT,
+                "intent": intent,
+                "staged": None,
+                "accept": None,
+                "reason": reason or "publication_incomplete",
+            }
+            self._save_apply(saved, create=True)
+            if reason is not None:
+                return self._observe_apply(saved)
+            return self._stage_apply(saved, before)
+        finally:
+            release()
+
+    def _stage_apply(self, saved, before):
+        intent = saved["intent"]
+        home, instance_id, run_id, draft_id, request_id = (
+            intent[key]
+            for key in ("home", "instance_id", "run_id", "draft_id", "request_id")
+        )
+        opt_in = intent["continue_after_apply"]
+        try:
+            with self._lock:
                 files = self._files(self._folder(draft_id) / "files")
                 token = uuid.uuid4().hex
                 frozen = self._folder(draft_id) / "frozen" / token
@@ -477,7 +693,7 @@ class WorkflowDrafts:
                 "home": home,
                 "instance_id": instance_id,
                 "run_id": run_id,
-                "base_state_version": base_state_version,
+                "base_state_version": intent["base_state_version"],
                 "draft_id": draft_id,
                 "frozen_token": token,
                 "files_sha256": _hash(files),
@@ -490,11 +706,20 @@ class WorkflowDrafts:
             }
             folder = self._publication(home, instance_id)
             _json(folder / "in-progress.json", record)
-            return self._publish(record)
-        finally:
-            release()
+            completed = self._publish(record, saved, opt_in=opt_in)
+            if not opt_in:
+                return completed
+            self._continue_apply(saved, before)
+        except (RouterUnavailable, OSError) as exc:
+            if not opt_in:
+                raise
+            reason = (
+                exc.code if isinstance(exc, RouterUnavailable) else "publication_io"
+            )
+            return self._observe_apply(saved, failure=reason)
+        return self._observe_apply(saved)
 
-    def _publish(self, record):
+    def _publish(self, record, saved=None, *, opt_in=False):
         home, instance_id, run_id = (
             record["home"],
             record["instance_id"],
@@ -511,18 +736,14 @@ class WorkflowDrafts:
             # Cancellation can follow a submit whose local completion write
             # failed. Preserve that actual receipt, without submitting anything
             # to a terminal run when no admission ever occurred.
-            from .router_client import request_digest
-
-            saved = record["submit_request"]
+            request = record["submit_request"]
             receipt = self.client.receipt(
-                home, saved["request_id"], instance_id=instance_id, run_id=run_id
+                home, request["request_id"], instance_id=instance_id, run_id=run_id
             )
             if receipt is not None:
-                receipt = self._exact_receipt(home, saved)
-                if receipt.get("request_digest") != request_digest(saved):
-                    raise RouterUnavailable("publication_receipt_mismatch", 409)
+                receipt = self._exact_receipt(home, request)
                 if not any(
-                    r["request_id"] == saved["request_id"] for r in record["receipts"]
+                    r["request_id"] == request["request_id"] for r in record["receipts"]
                 ):
                     record["receipts"].append(receipt)
                     _json(folder / "in-progress.json", record)
@@ -530,6 +751,27 @@ class WorkflowDrafts:
             self._control(record, "pause_request", "pause_run")
             run = self._quiescent(home, instance_id, run_id)
             terminal = run["status"] in TERMINAL
+        request = record["submit_request"]
+        if (
+            not terminal
+            and not opt_in
+            and saved
+            and saved["intent"]["continue_after_apply"]
+            and request
+            and self._observed_receipt(home, request) is not None
+        ):
+            # This submit was already admitted. Verify the published candidate
+            # before finishing the marker.
+            receipt = self._control(record, "submit_request", "submit_revision")
+            published = self.client.validate_revision(home, instance_id, run_id=run_id)
+            if not (
+                published["valid"]
+                and published["draft_revision"]["candidate_id"]
+                == record["candidate_id"]
+                and receipt.get("candidate_id") == record["candidate_id"]
+            ):
+                raise RouterUnavailable("publication_hash_mismatch", 409)
+            return self._finish_publication(record, saved, terminal=False)
         if terminal and record["candidate_id"] is not None:
             retained_context = self.client.validate_revision(
                 home, instance_id, run_id=run_id, workflow_file=frozen / "workflow.json"
@@ -565,6 +807,13 @@ class WorkflowDrafts:
         current = self.client.inspect_run(home, instance_id, run_id)
         if not terminal and current["state_version"] != version:
             raise RouterUnavailable("stale_state_version", 409)
+        if not terminal and opt_in:
+            if not self._writers_known(current) or current.get("quiescent") is not True:
+                raise RouterUnavailable("publication_writer_unresolved", 409)
+            if (current.get("run_gate") or {}).get(
+                "reason"
+            ) != "operator_pause" or current.get("cancel_requested") is not False:
+                raise RouterUnavailable("publication_run_stopped", 409)
         instance = self.client.inspect_instance(home, instance_id)
         destination = Path(instance["workflow_file"]).parent
         # Public catalog's ownership check also protects in-place publication.
@@ -593,8 +842,15 @@ class WorkflowDrafts:
                 "status": current["status"],
                 "state_version": current["state_version"],
             }
+        return self._finish_publication(record, saved, terminal=terminal)
+
+    def _finish_publication(self, record, saved, *, terminal):
+        folder = self._publication(record["home"], record["instance_id"])
         record["status"] = "terminal_files_ready" if terminal else "paused_pending"
         _json(folder / "completed.json", record)
+        if saved is not None:
+            saved["staged"] = record
+            self._save_apply(saved)
         marker, _ = validate_file_target(folder / "in-progress.json")
         marker.unlink()
         return record
@@ -607,11 +863,22 @@ class WorkflowDrafts:
             if not exists:
                 raise RouterUnavailable("publication_not_found", 404)
             try:
-                record = json.loads(target.read_bytes())
+                record = strict_json(target.read_bytes())
                 self._marker(record, home, instance_id, IN_PROGRESS)
             except (ValueError, TypeError, KeyError) as exc:
                 raise RouterUnavailable("publication_evidence_invalid", 409) from exc
-            return self._publish(record)
+            saved = self._read_apply(home, record["request_id"])
+            if saved is not None:
+                self._check_apply_target(record, saved["intent"])
+                _, completed = self._publication_records(
+                    home, instance_id, record["request_id"]
+                )
+                if completed is not None:
+                    saved["staged"] = completed
+                    self._save_apply(saved)
+                    target.unlink()
+                    return completed
+            return self._publish(record, saved)
         finally:
             release()
 
@@ -662,66 +929,381 @@ class WorkflowDrafts:
             ):
                 raise ValueError
 
-    def publication_status(self, home, instance_id, request_id):
-        """Exact-Apply publication facts, read without the publication lock.
+    def _completed_marker(self, record, home, instance_id):
+        self._marker(record, home, instance_id, COMPLETED)
+        terminal = "terminal_evidence" in record
+        evidence = record.get("terminal_evidence")
+        if record["status"] != (
+            "terminal_files_ready" if terminal else "paused_pending"
+        ) or (
+            terminal
+            and not (
+                type(evidence) is dict
+                and evidence.keys() == {"status", "state_version"}
+                and evidence["status"] in TERMINAL
+                and type(evidence["state_version"]) is int
+            )
+        ):
+            raise ValueError
 
-        Both markers are strictly checked, and only one for this request
-        counts. While both exist, every in-progress value must equal the
-        completed one. A later Apply replaces `completed.json`, so an older
-        request becomes unknown (`publication_not_found`). Nothing is repaired,
-        published, accepted or resumed.
-        """
+    def _publication_records(self, home, instance_id, request_id):
         folder = self._publication(home, instance_id)
         found = {}
-        for name, allowed in (
-            ("in-progress.json", IN_PROGRESS),
-            ("completed.json", COMPLETED),
-        ):
+        for name in ("in-progress.json", "completed.json"):
             target, exists = validate_file_target(folder / name)
             if not exists:
                 continue
             try:
-                # Strict parse: duplicate keys and NaN/Infinity are invalid.
                 record = strict_json(target.read_bytes())
-                self._marker(record, home, instance_id, allowed)
                 if name == "completed.json":
-                    terminal = "terminal_evidence" in record
-                    evidence = record.get("terminal_evidence")
-                    if record["status"] != (
-                        "terminal_files_ready" if terminal else "paused_pending"
-                    ) or (
-                        terminal
-                        and not (
-                            type(evidence) is dict
-                            and evidence.keys() == {"status", "state_version"}
-                            and evidence["status"] in TERMINAL
-                            and type(evidence["state_version"]) is int
-                        )
-                    ):
-                        raise ValueError
+                    self._completed_marker(record, home, instance_id)
+                else:
+                    self._marker(record, home, instance_id, IN_PROGRESS)
+            except FileNotFoundError:
+                # Completion may unlink the progress marker during this read.
+                continue
             except (ValueError, TypeError, KeyError) as exc:
                 raise RouterUnavailable("publication_evidence_invalid", 409) from exc
             if record["request_id"] == request_id:
                 found[name] = record
-        if not found:
-            raise RouterUnavailable("publication_not_found", 404)
         progress = found.get("in-progress.json")
         completed = found.get("completed.json")
-        if progress and completed and any(
-            key not in completed or completed[key] != value
-            for key, value in progress.items()
+        if (
+            progress
+            and completed
+            and any(
+                key not in completed or completed[key] != value
+                for key, value in progress.items()
+            )
         ):
             raise RouterUnavailable("publication_evidence_invalid", 409)
 
-        def projected(record):
-            if record is None:
-                return None
-            return {k: v for k, v in record.items() if k != "frozen_token"}
+        return progress, completed
+
+    @staticmethod
+    def _writers_known(run):
+        return (
+            isinstance(run.get("invocations"), list)
+            and isinstance(run.get("inflight_invocations"), list)
+            and all(
+                row.get("writer_state") == "stopped"
+                or (
+                    row.get("writer_state") == "running"
+                    and row.get("id") in run["inflight_invocations"]
+                )
+                for row in run["invocations"]
+            )
+        )
+
+    def _preflight(self, run):
+        if not self.client.supports_guarded_accept():
+            return "guarded_accept_unavailable"
+        if run.get("mode") != "live":
+            return "edit_mode_ineligible"
+        if not self._writers_known(run):
+            return "publication_writer_unresolved"
+        gate = run.get("run_gate")
+        if (
+            "run_gate" not in run
+            or run.get("cancel_requested") is not False
+            or (gate is not None and gate.get("reason") != "operator_pause")
+        ):
+            return "publication_run_stopped"
+        if any(row.get("status") == "queued" for row in run["controls"]):
+            return "controls_pending"
+        return None
+
+    def _accept_request(self, record, request_id, version):
+        request = self._request(
+            "accept_revision",
+            record["instance_id"],
+            record["run_id"],
+            request_id,
+            version,
+        )
+        request["payload"] = {
+            "candidate_id": record["candidate_id"],
+            "expected_previous_request_id": record["submit_request"]["request_id"],
+        }
+        return request
+
+    def _continue_apply(self, saved, before):
+        record = saved["staged"]
+        run = self._checked_run(record["home"], record["instance_id"], record["run_id"])
+        reason = self._accept_blocker(record, before, run)
+        if reason is None:
+            saved["accept"] = self._accept_request(
+                record, uuid.uuid4().hex, run["state_version"]
+            )
+            saved["reason"] = "accept_receipt_unavailable"
+        else:
+            saved["reason"] = reason
+        self._save_apply(saved)
+        if saved["accept"] is not None:
+            # Only the original uninterrupted Apply can dispatch this exact body.
+            self.client.execute_request(record["home"], saved["accept"])
+
+    def _accept_blocker(self, record, before, run):
+        if run["status"] in TERMINAL or run.get("cancel_requested") is not False:
+            return "publication_run_stopped"
+        if run.get("mode") != "live":
+            return "edit_mode_ineligible"
+        if before.get("run_gate") is not None:
+            return "preexisting_run_gate"
+        if (
+            not self._writers_known(run)
+            or run.get("quiescent") is not True
+            or (run["inflight_invocations"])
+        ):
+            return "publication_writer_unresolved"
+        pause = record["pause_request"]
+        if pause is None or run.get("run_gate") != {
+            "reason": "operator_pause",
+            "request_id": pause["request_id"],
+        }:
+            return "apply_gate_unconfirmed"
+        if len(record["receipts"]) != 2:
+            return "publication_receipt_mismatch"
+        pause_receipt, submit_receipt = record["receipts"]
+        if not (
+            _receipt_matches(pause_receipt, pause)
+            and pause_receipt.get("status") == "applied"
+            and pause_receipt.get("action") == "paused"
+            # Core requires a null version for stops. Verify that the exact
+            # pause changed the Apply version before clearing its gate.
+            and pause_receipt.get("state_version") == before["state_version"] + 1
+        ):
+            return "apply_gate_unconfirmed"
+        submit = record["submit_request"]
+        candidate = record["candidate_id"]
+        if not (
+            _receipt_matches(submit_receipt, submit)
+            and submit_receipt.get("status") == "applied"
+            and submit_receipt.get("action") == "submitted"
+            and submit_receipt.get("candidate_id") == candidate
+            and (run.get("pending_revision") or {}).get("candidate_id") == candidate
+        ):
+            return "pending_candidate_unconfirmed"
+        if run.get("controls") != [*before["controls"], pause_receipt, submit_receipt]:
+            return "controls_changed"
+        version = submit_receipt.get("state_version")
+        if (
+            type(version) is not int
+            or version <= submit["expected_state_version"]
+            or run["state_version"] != version
+        ):
+            return "stale_state_version"
+        return None
+
+    def _observe_apply(self, saved, *, failure=None):
+        intent = saved["intent"]
+        home, instance_id, run_id, request_id = (
+            intent[key] for key in ("home", "instance_id", "run_id", "request_id")
+        )
+        progress, completed = self._publication_records(home, instance_id, request_id)
+        if (
+            saved["staged"] is not None
+            and completed is not None
+            and (saved["staged"] != completed)
+        ):
+            raise RouterUnavailable("publication_evidence_invalid", 409)
+        record = completed or saved["staged"] or progress
+        if record is not None:
+            self._check_apply_target(record, intent)
+        result = _public_record(record) or {
+            key: value
+            for key, value in intent.items()
+            if key not in {"continue_after_apply", "state_home"}
+        }
+        request = saved["accept"]
+        receipt = submit = run = None
+        reason = failure or saved["reason"]
+        if (completed or saved["staged"]) and reason == "publication_incomplete":
+            reason = "accept_not_dispatched"
+        status = "blocked"
+        if reason in {
+            "publication_incomplete",
+            "publication_io",
+            "publication_writer_unresolved",
+            "accept_receipt_unavailable",
+            "publication_receipt_mismatch",
+        }:
+            status = "uncertain"
+        observation_error = None
+        try:
+            if request is not None:
+                receipt = self._observed_receipt(home, request)
+            if record is not None and record["submit_request"] is not None:
+                submit = self._observed_receipt(home, record["submit_request"])
+        except (OSError, RouterUnavailable) as exc:
+            observation_error = exc
+        try:
+            run = self._checked_run(home, instance_id, run_id)
+        except (OSError, RouterUnavailable) as exc:
+            observation_error = observation_error or exc
+        witness = None
+        if observation_error is not None:
+            code = getattr(observation_error, "code", None)
+            status = "uncertain"
+            reason = (
+                code
+                if code
+                in {"publication_receipt_mismatch", "observation_target_mismatch"}
+                else "continuation_observation_unavailable"
+            )
+        elif request is not None:
+            witness = self._revision_progress(receipt, run)
+            status, reason = self._accept_status(receipt, run, witness)
+        if request is not None:
+            step = "Inspect the accept receipt and current run before another control."
+        elif reason == "guarded_accept_unavailable":
+            step = "Use Core with guarded acceptance and a new Apply request ID."
+        elif reason == "publication_writer_unresolved":
+            step = (
+                "Verify and reconcile the exact writer before repair or continuation."
+            )
+        elif progress is not None and completed is None:
+            step = "Inspect the publication and writers before repair-publication."
+        else:
+            step = (
+                "Inspect the run and its gates before a new Apply or explicit control."
+            )
+        result["continuation"] = {
+            "status": status,
+            "reason": reason,
+            "next_step": step,
+            "observed_at": datetime.now(UTC).isoformat(),
+            "accept_request_id": request["request_id"] if request else None,
+            "accept_receipt": receipt,
+            "submit_receipt": submit,
+            "progress": witness,
+            "run": self._run_observation(run) if run is not None else None,
+        }
+        return result
+
+    def _observed_receipt(self, home, request):
+        receipt = self.client.receipt(
+            home,
+            request["request_id"],
+            instance_id=request["instance_id"],
+            run_id=request["run_id"],
+        )
+        if receipt is not None and not _receipt_matches(receipt, request):
+            raise RouterUnavailable("publication_receipt_mismatch", 409)
+        return receipt
+
+    def _accept_status(self, receipt, run, witness):
+        if receipt is None or receipt.get("status") == "queued":
+            return "uncertain", "accept_receipt_unavailable"
+        if receipt.get("status") == "refused":
+            return "blocked", receipt.get("code") or "accept_refused"
+        if receipt.get("status") != "applied":
+            return "uncertain", "accept_receipt_unconfirmed"
+        if receipt.get("action") == "candidate_superseded":
+            return "blocked", "candidate_superseded"
+        revision = receipt.get("revision_id")
+        version = receipt.get("state_version")
+        if not (
+            receipt.get("action") == "revision_accepted"
+            and receipt.get("accepted_revision") is True
+            and isinstance(revision, str)
+            and type(version) is int
+        ):
+            return "uncertain", "accept_receipt_unconfirmed"
+        if not self._writers_known(run):
+            return "uncertain", "publication_writer_unresolved"
+        if run.get("cancel_requested") or run.get("run_gate") is not None:
+            return "blocked", "run_gated_after_acceptance"
+        if run.get("active_revision") != revision:
+            return "accepted", "active_revision_changed"
+        if witness is not None:
+            return "progress_observed", "accepted_revision_progress"
+        return "accepted", "progress_unconfirmed"
+
+    @staticmethod
+    def _revision_progress(receipt, run):
+        receipt = receipt or {}
+        revision = receipt.get("revision_id")
+        version = receipt.get("state_version")
+        if not (
+            receipt.get("status") == "applied"
+            and receipt.get("accepted_revision") is True
+            and receipt.get("action") == "revision_accepted"
+            and isinstance(revision, str)
+            and type(version) is int
+        ):
+            return None
+        for field, kind, identity, earlier in (
+            ("invocations", "invocation", "id", version + 1),
+            ("transitions", "transition", "completion_id", version),
+        ):
+            for row in reversed(run.get(field, [])):
+                if row.get("revision_id") == revision and row["version"] >= earlier:
+                    return {
+                        "kind": kind,
+                        "invocation_id": row[identity],
+                        **{
+                            key: row[key]
+                            for key in ("plane_id", "node", "revision_id", "version")
+                        },
+                    }
+        return None
+
+    @staticmethod
+    def _run_observation(run):
+        return {
+            **{
+                key: run.get(key)
+                for key in (
+                    "status",
+                    "mode",
+                    "state_version",
+                    "run_gate",
+                    "active_revision",
+                    "quiescent",
+                    "cancel_requested",
+                )
+            },
+            "pending_candidate_id": (run.get("pending_revision") or {}).get(
+                "candidate_id"
+            ),
+            "planes": {
+                plane_id: {key: plane.get(key) for key in ("status", "pause_reason")}
+                for plane_id, plane in run.get("planes", {}).items()
+            },
+            "writer_states": sorted(
+                {
+                    row.get("writer_state") or "unknown"
+                    for row in run.get("invocations", [])
+                }
+            ),
+        }
+
+    def publication_status(self, home, instance_id, request_id):
+        """Read the exact publication, including durable opt-in observations."""
+        saved = self._read_apply(home, request_id)
+        if saved is not None and saved["intent"]["continue_after_apply"]:
+            intent = saved["intent"]
+            if (home, instance_id) != (intent["home"], intent["instance_id"]):
+                raise RouterUnavailable("observation_target_mismatch", 409)
+            observed = self._observe_apply(saved)
+            completed = (
+                observed
+                if observed.get("status") in {"paused_pending", "terminal_files_ready"}
+                else None
+            )
+            progress = observed if completed is None else None
+        else:
+            progress, completed = self._publication_records(
+                home, instance_id, request_id
+            )
+            if progress is None and completed is None:
+                raise RouterUnavailable("publication_not_found", 404)
 
         return {
             "home": home,
             "instance_id": instance_id,
             "request_id": request_id,
-            "in_progress": projected(progress),
-            "completed": projected(completed),
+            "in_progress": _public_record(progress),
+            "completed": _public_record(completed),
         }

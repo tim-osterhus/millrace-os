@@ -66,6 +66,13 @@ def test_router_schema_preserves_validation_version_and_distinct_authority(tmp_p
     assert "/api/v1/router/requests/{request_id}" in paths
     assert "/api/v1/router/drafts/{draft_id}/apply" in paths
     assert paths["/api/v1/router/validate"]["post"]["responses"]["200"]
+    definitions = document["components"]["schemas"]
+    applied = definitions["DraftApplyInput"]
+    assert "continue_after_apply" not in applied["required"]
+    option = applied["properties"]["continue_after_apply"]
+    assert option["type"] == "boolean" and option["default"] is False
+    repair = definitions["PublicationRepairInput"]
+    assert "continue_after_apply" not in repair["properties"]
 
 
 def test_call_v1_schema_stays_exact_with_separate_v2():

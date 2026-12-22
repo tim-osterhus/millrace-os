@@ -289,6 +289,7 @@ def _parser() -> argparse.ArgumentParser:
             command.add_argument("--run", required=name == "apply")
         if name == "apply":
             command.add_argument("--base-state-version", type=int, required=True)
+            command.add_argument("--continue-after-apply", action="store_true")
         if name in {"apply", "publication-status"}:
             command.add_argument("--request-id", required=True)
     client = subparsers.add_parser(
@@ -721,6 +722,8 @@ def _router(args):
                         base_state_version=args.base_state_version,
                         request_id=args.request_id,
                     )
+                    if args.continue_after_apply:
+                        body["continue_after_apply"] = True
     if method == "GET" and query:
         route += "?" + urllib.parse.urlencode(query)
     token = CredentialStore(config.credential_path).ensure()

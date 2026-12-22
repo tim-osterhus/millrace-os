@@ -91,6 +91,44 @@ def test_health_command_formats_ipv6_endpoint_for_http(
     assert json.loads(capsys.readouterr().out)["status"] == "ok"
 
 
+def test_draft_apply_cli_sends_continuation_only_when_selected(monkeypatch, tmp_path):
+    sent = []
+
+    class Response:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def read(self, _limit):
+            return b'{"data": {}}'
+
+    class Opener:
+        def open(self, request, timeout):
+            sent.append(request)
+            return Response()
+
+    monkeypatch.setattr(
+        "millrace_os.cli.urllib.request.build_opener", lambda *_: Opener()
+    )
+    command = [
+        "router", "draft", "apply", "--home", "main", "--draft", "draft",
+        "--instance", "instance", "--run", "run", "--base-state-version", "4",
+        "--request-id", "a" * 32, "--config-dir", str(tmp_path / "config"),
+        "--state-dir", str(tmp_path / "state"),
+    ]
+    assert main(command) == 0
+    assert main(command + ["--continue-after-apply"]) == 0
+    default, opted_in = sent
+    assert default.full_url == opted_in.full_url
+    assert default.full_url.endswith("/api/v1/router/drafts/draft/apply")
+    assert default.method == opted_in.method == "POST"
+    body = json.loads(default.data)
+    assert "continue_after_apply" not in body
+    assert json.loads(opted_in.data) == body | {"continue_after_apply": True}
+
+
 def test_router_cli_preserves_saved_envelope_and_disables_proxy_redirects(
     monkeypatch, tmp_path, capsys
 ):

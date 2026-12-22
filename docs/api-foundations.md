@@ -113,4 +113,17 @@ three JSON files are packaged wheel resources and checked byte-for-byte by tests
 
 Router controls use tracked non-daemon workers. Core is imported lazily through the public Plus execution/v2 handshake. Missing or mismatched Core produces a typed router availability error without changing foundation trust/readiness. Catalog authoring imports independently and does not require Core.
 
+`POST /api/v1/router/drafts/{draft_id}/apply` accepts the optional strict boolean
+`continue_after_apply`, defaulting to false. The opted-in path uses guarded
+acceptance on supported live-edit runs. HTTP 202 still reports an ongoing owned
+call. A completed response includes the timestamped `data.continuation`
+observation alongside publication data. Its `status` is `progress_observed`,
+`accepted`, `blocked`, or `uncertain`, with a reason and next step. The
+exact-request publication read at `GET /api/v1/router/publications/{instance_id}`
+refreshes available Core state and receipt evidence after the local call has
+expired. The local-call read returns the cached response and its observation
+time. A repeat binds the original draft, target, version and option to that
+request ID. The [router operation guide](router-operation.md#publish-and-choose-how-to-continue)
+describes the evidence and operator recovery.
+
 The packaged JSON schemas and OpenAPI derive from the source models/routes through the existing exporter. Session mutations document Origin and CSRF requirements. The original action shell and foundation SSE remain separate unavailable/non-durable surfaces.

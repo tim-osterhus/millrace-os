@@ -228,6 +228,13 @@ documented routes in [router views](router-views.md),
   pause_plane, resume_plane, cancel_plane, redirect_plane,
   reconcile_invocation, update_instance_config and release_project_hold. The
   request body is otherwise sent unchanged; Core validates it.
+- **Draft Apply** accepts the optional boolean `continue_after_apply`, which
+  defaults to false. The bridge forwards the selected value to the Apply POST.
+  With true, the OS result reports guarded acceptance and observed progress or
+  a reason and next step. HTTP 202 still reports ongoing work. Use
+  `millrace_v2_local_call` for the owned call or `publication_status` for durable
+  observation after restart. Explicit `repair_publication` stages a pending
+  revision and leaves continuation to separate operator controls.
 - **Schemas:** the packaged `schemas/mcp-tools-v2.json` holds the full fixed
   bundle and its digest. `discover`/`bridge` reports the same digest.
 - **Not covered:**

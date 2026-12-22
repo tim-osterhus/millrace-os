@@ -731,6 +731,7 @@ TOOL_SPECS_V2 = {
                 **_TARGET,
                 "base_state_version": (Annotated[int, Field(ge=1)], ...),
                 "request_id": (UUID, ...),
+                "continue_after_apply": (bool, False),
             },
             "repair_publication": {"home": _HOME, "instance_id": (UUID, ...)},
             "publication_status": {

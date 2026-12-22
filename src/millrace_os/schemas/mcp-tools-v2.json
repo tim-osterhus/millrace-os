@@ -1,6 +1,6 @@
 {
   "contract": "millrace-os-mcp-tools/v2",
-  "sha256": "14bd9684136c100c2c93e6735592626b1324ae7e4393a38ac21a7e404e36b62f",
+  "sha256": "82eec9aa8c58b7c7363f4be619f9805beaffacedaade0001eea3499f7fdb2e54",
   "tools": [
     {
       "inputSchema": {
@@ -959,6 +959,11 @@
                 "minimum": 1,
                 "title": "Base State Version",
                 "type": "integer"
+              },
+              "continue_after_apply": {
+                "default": false,
+                "title": "Continue After Apply",
+                "type": "boolean"
               },
               "draft_id": {
                 "pattern": "^[0-9a-f]{32}$",

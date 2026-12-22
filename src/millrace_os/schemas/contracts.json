@@ -574,6 +574,12 @@
         "title": "Base State Version",
         "type": "integer"
       },
+      "continue_after_apply": {
+        "default": false,
+        "description": "Request guarded acceptance after staging.",
+        "title": "Continue After Apply",
+        "type": "boolean"
+      },
       "home": {
         "maxLength": 96,
         "minLength": 1,

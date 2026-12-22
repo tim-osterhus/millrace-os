@@ -337,6 +337,9 @@ class DraftApplyInput(Contract):
     request_id: Annotated[
         str, Field(min_length=32, max_length=32, pattern=r"^[0-9a-f]{32}$")
     ]
+    continue_after_apply: bool = Field(
+        default=False, description="Request guarded acceptance after staging."
+    )
 
 
 class PublicationRepairInput(Contract):

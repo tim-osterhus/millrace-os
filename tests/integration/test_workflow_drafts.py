@@ -1,6 +1,7 @@
 """Manual authoring/publication uses real public command controls and frozen files."""
 
 import base64
+import copy
 import json
 from uuid import uuid4
 
@@ -46,6 +47,417 @@ def expanded(files):
     graph["control_files"].append("archive.py")
     result["workflow.json"] = json.dumps(graph)
     return result
+
+
+def opt_in_body(instance, run, version):
+    return {
+        "home": "default",
+        "instance_id": instance,
+        "run_id": run,
+        "base_state_version": version,
+        "request_id": uuid4().hex,
+        "continue_after_apply": True,
+    }
+
+
+def finished_apply(h, endpoint, body):
+    def observe():
+        response = h.http.post(endpoint, json=body)
+        assert response.status_code in (200, 202), response.text
+        return response.json()["data"] if response.status_code == 200 else None
+
+    return h.until(observe, timeout=12)
+
+
+@pytest.mark.parametrize("race", [None, "before_submit", "before_accept"])
+def test_opt_in_live_progress_and_same_version_stop(
+    router_harness, workflow_files, monkeypatch, race
+):
+    from millrace_os.router_client import request_digest
+
+    h = router_harness
+    workflow, project = h.flow(wait=True)
+    files = workflow_files(wait=True)
+    graph = json.loads(files["workflow.json"])
+    graph["planes"]["side"] = copy.deepcopy(graph["planes"]["main"])
+    files["workflow.json"] = json.dumps(graph)
+    (workflow / "workflow.json").write_text(files["workflow.json"])
+    instance = h.create(workflow, project)
+    run = h.start_run(instance, mode="live")["run_id"]
+    h.until(lambda: (project / "started").exists())
+    side = h.send(h.request("pause_plane", instance, run, plane="side"))
+    assert side["action"] == "paused"
+    h.until(
+        lambda: all(
+            row["joined"]
+            for row in h.service.router_workers.snapshot()
+            if row["slot"] == "stop"
+        )
+    )
+    before = h.read(instance, run)
+    assert before["run_gate"] is None and before["inflight_invocations"]
+    identity = draft(h, expanded(files))
+    other_draft = draft(h, expanded(files))
+    body = opt_in_body(instance, run, before["state_version"])
+    endpoint = f"/api/v1/router/drafts/{identity}/apply"
+    client = h.service.router_client
+    execute = client.execute_request
+    accepts = []
+    stops = []
+
+    def interleave(home, request, **kwargs):
+        operation = request["operation"]
+        if operation == "accept_revision":
+            accepts.append((home, request))
+        if (race, operation) in {
+            ("before_submit", "submit_revision"),
+            ("before_accept", "accept_revision"),
+        }:
+            snapshot = client.inspect_run(home, instance, run)
+            stop = execute(home, h.request("pause_run", instance, run))
+            assert stop["action"] == "already_paused"
+            assert stop["state_version"] == snapshot["state_version"]
+            assert request["expected_state_version"] == stop["state_version"]
+            stops.append(stop)
+        return execute(home, request, **kwargs)
+
+    monkeypatch.setattr(client, "execute_request", interleave)
+    try:
+        initial = h.http.post(endpoint, json=body)
+        assert initial.status_code == 202, initial.text
+        assert initial.json()["data"]["continuation"]["reason"] == "apply_call_pending"
+        assert h.http.post(endpoint, json=body).status_code == 202
+        for path, changed in (
+            (endpoint, body | {"continue_after_apply": False}),
+            (f"/api/v1/router/drafts/{other_draft}/apply", body),
+        ):
+            conflict = h.http.post(path, json=changed)
+            assert conflict.status_code == 409
+            assert conflict.json()["code"] == "request_id_reused"
+        pause = h.until(lambda: h.read(instance, run)["run_gate"])
+    finally:
+        (project / "release").write_text("complete first invocation")
+
+    applied = finished_apply(h, endpoint, body)
+    observation = applied["continuation"]
+    submitted = observation["submit_receipt"]
+    assert submitted["request_id"] == body["request_id"]
+    assert submitted["candidate_id"] == applied["candidate_id"]
+    assert submitted["status"] == "applied"
+    assert submitted["instance_id"] == instance and submitted["run_id"] == run
+    assert applied["pause_request"]["expected_state_version"] is None
+    assert applied["receipts"][0]["state_version"] == before["state_version"] + 1
+    assert applied["pause_request"]["request_id"] == pause["request_id"]
+    assert "frozen_token" not in applied
+    final = h.read(instance, run)
+    assert final["planes"]["side"]["pause_reason"] == "operator_pause"
+    assert not any(r["operation"].startswith("resume_") for r in final["controls"])
+    assert len(stops) == (1 if race else 0)
+    if race == "before_submit":
+        assert not accepts
+        assert observation["status"] == "blocked"
+        assert observation["reason"] == "controls_changed"
+        assert final["controls"][-2:] == [stops[0], submitted]
+    else:
+        [(home, accept)] = accepts
+        receipt = observation["accept_receipt"]
+        assert home == "default" and accept["instance_id"] == instance
+        assert accept["run_id"] == run and accept["plane_id"] is None
+        assert accept["expected_state_version"] == submitted["state_version"]
+        assert accept["payload"] == {
+            "candidate_id": applied["candidate_id"],
+            "expected_previous_request_id": body["request_id"],
+        }
+        assert receipt["request_id"] == accept["request_id"] != submitted["request_id"]
+        assert receipt["request_digest"] == request_digest(accept)
+        assert receipt == final["controls"][-1]
+        if race == "before_accept":
+            assert final["controls"][-3:] == [submitted, stops[0], receipt]
+            assert receipt["status"] == "refused"
+            assert observation["status"] == "blocked"
+            assert (
+                observation["reason"] == receipt["code"] == "previous_request_mismatch"
+            )
+        else:
+            assert receipt["action"] == "revision_accepted"
+            assert observation["status"] == "progress_observed"
+            witness = observation["progress"]
+            assert witness["kind"] == "invocation" and witness["node"] == "archive"
+            assert witness["revision_id"] == receipt["revision_id"]
+            assert final["active_revision"] == receipt["revision_id"]
+            assert final["run_gate"] is None and final["pending_revision"] is None
+            assert any(
+                row["node"] == "archive"
+                and row["revision_id"] == receipt["revision_id"]
+                for row in final["invocations"]
+            )
+            assert (project / "archive.txt").read_text() == "archived 42\n"
+    if race:
+        assert final["run_gate"] == pause and final["count"] == 1
+        assert final["pending_revision"]["candidate_id"] == applied["candidate_id"]
+        assert not (project / "archive.txt").exists()
+
+
+@pytest.mark.parametrize(
+    "case, reason",
+    [
+        ("unsupported", "guarded_accept_unavailable"),
+        ("locked", "edit_mode_ineligible"),
+        ("writer", "publication_writer_unresolved"),
+        ("explicit_pause", "preexisting_run_gate"),
+        ("candidate", "pending_candidate_unconfirmed"),
+        ("stale", "stale_state_version"),
+        ("cancel", "publication_run_stopped"),
+    ],
+)
+def test_opt_in_checks_target_eligibility_and_fresh_state(
+    router_harness, workflow_files, monkeypatch, case, reason
+):
+    h = router_harness
+    workflow, project = h.flow(pause=True)
+    instance = h.create(workflow, project)
+    run = h.start_run(instance, mode="locked" if case == "locked" else "live")["run_id"]
+    before = h.settled(instance, run, "paused")
+    if case == "explicit_pause":
+        h.send(h.request("pause_run", instance, run))
+        before = h.settled(instance, run, "paused")
+    client = h.service.router_client
+    if case == "unsupported":
+        monkeypatch.setattr("millrace_os.router_client.version", lambda _: "0.23.2")
+    if case in {"writer", "candidate", "stale"}:
+        inspect = client.inspect_run
+
+        def altered(*args):
+            current = inspect(*args)
+            if case == "writer":
+                return current | {
+                    "invocations": [
+                        row | {"writer_state": "unknown"}
+                        for row in current["invocations"]
+                    ]
+                }
+            if current["pending_revision"] is not None:
+                if case == "candidate":
+                    return current | {"pending_revision": {"candidate_id": "0" * 64}}
+                return current | {"state_version": current["state_version"] + 1}
+            return current
+
+        monkeypatch.setattr(client, "inspect_run", altered)
+    if case == "cancel":
+        drafts = h.service.workflow_drafts
+        publish = drafts._publish
+
+        def publish_then_cancel(*args, **kwargs):
+            result = publish(*args, **kwargs)
+            assert (
+                client.execute_request(
+                    "default", h.request("cancel_run", instance, run)
+                )["status"]
+                == "applied"
+            )
+            return result
+
+        monkeypatch.setattr(drafts, "_publish", publish_then_cancel)
+    identity = draft(h, expanded(workflow_files(pause=True)))
+    body = opt_in_body(instance, run, before["state_version"])
+    endpoint = f"/api/v1/router/drafts/{identity}/apply"
+    h.service.router_workers.observation_timeout = 2
+    for bad in (None, "true", 1):
+        assert (
+            h.http.post(endpoint, json=body | {"continue_after_apply": bad}).status_code
+            == 422
+        )
+    stale = h.http.post(
+        endpoint,
+        json=body
+        | {
+            "base_state_version": before["state_version"] + 1,
+            "request_id": uuid4().hex,
+        },
+    )
+    assert stale.status_code == 409 and stale.json()["code"] == "stale_state_version"
+    wrong = h.http.post(
+        endpoint, json=body | {"run_id": uuid4().hex, "request_id": uuid4().hex}
+    )
+    assert wrong.status_code == 409 and wrong.json()["code"] == "core_unknown_run"
+    assert not (workflow / "archive.py").exists()
+    applied = finished_apply(h, endpoint, body)
+    assert applied["continuation"]["reason"] == reason
+    assert applied["continuation"]["accept_request_id"] is None
+    after = h.read(instance, run)
+    assert not (project / "archive.txt").exists()
+    assert not any(row["operation"] == "accept_revision" for row in after["controls"])
+    if case in {"unsupported", "locked", "writer"}:
+        assert not (workflow / "archive.py").exists()
+    if case == "explicit_pause":
+        assert after["run_gate"] == before["run_gate"]
+        assert after["pending_revision"]["candidate_id"] == applied["candidate_id"]
+
+
+@pytest.mark.parametrize("window", ["publish", "submit_receipt", "staged", "accepted"])
+def test_opt_in_interrupted_apply_observes_without_replay(
+    router_harness, workflow_files, monkeypatch, window
+):
+    import millrace_os.workflow_drafts as writes
+
+    h = router_harness
+    workflow, project = h.flow(pause=True)
+    instance = h.create(workflow, project)
+    run = h.start_run(instance, mode="live")["run_id"]
+    before = h.settled(instance, run, "paused")
+    files = expanded(workflow_files(pause=True))
+    identity = draft(h, files)
+    body = opt_in_body(instance, run, before["state_version"])
+    endpoint = f"/api/v1/router/drafts/{identity}/apply"
+    client, drafts = h.service.router_client, h.service.workflow_drafts
+    write, save = writes._write, writes._json
+    execute, receipt = client.execute_request, client.receipt
+    watched, dispatches, accepted = [], [], []
+
+    def interrupt_write(path, raw):
+        if path.is_relative_to(workflow):
+            watched.append(path)
+            if window == "publish" and len(watched) == 1:
+                raise OSError("interrupted watched publication")
+        return write(path, raw)
+
+    def interrupt_execute(home, request, **kwargs):
+        dispatches.append(request["operation"])
+        observed = execute(home, request, **kwargs)
+        if window == "accepted" and request["operation"] == "accept_revision":
+            assert observed["action"] == "revision_accepted"
+            accepted.append(observed)
+            raise OSError("interrupted after Core acceptance")
+        return observed
+
+    def unavailable_receipt(home, identity, **targets):
+        observed = receipt(home, identity, **targets)
+        if accepted and identity == accepted[0]["request_id"]:
+            return None
+        return observed
+
+    def interrupt_continuation(*args):
+        raise OSError("interrupted after staged publication")
+
+    def interrupt_submit(path, record):
+        if path.name == "in-progress.json" and any(
+            r["operation"] == "submit_revision" for r in record["receipts"]
+        ):
+            raise OSError("interrupted after Core submission")
+        return save(path, record)
+
+    monkeypatch.setattr(writes, "_write", interrupt_write)
+    monkeypatch.setattr(client, "execute_request", interrupt_execute)
+    monkeypatch.setattr(client, "receipt", unavailable_receipt)
+    if window == "staged":
+        monkeypatch.setattr(drafts, "_continue_apply", interrupt_continuation)
+    if window == "submit_receipt":
+        monkeypatch.setattr(writes, "_json", interrupt_submit)
+    interrupted = finished_apply(h, endpoint, body)
+    observation = interrupted["continuation"]
+    assert observation["status"] == "uncertain" and observation["next_step"]
+    assert observation["reason"] == (
+        "accept_receipt_unavailable" if window == "accepted" else "publication_io"
+    )
+    if window == "accepted":
+        assert observation["accept_request_id"] == accepted[0]["request_id"]
+        assert observation["accept_receipt"] is None
+    expect = {
+        "publish": ["pause_run"],
+        "submit_receipt": ["pause_run", "submit_revision"],
+        "staged": ["pause_run", "submit_revision"],
+        "accepted": ["pause_run", "submit_revision", "accept_revision"],
+    }
+    assert dispatches == expect[window]
+    local = h.http.get(
+        f"/api/v1/router/local-calls/{body['request_id']}", params={"home": "default"}
+    ).json()
+    assert local["result"] == interrupted
+    assert local["observed_at"] == observation["observed_at"]
+    assert finished_apply(h, endpoint, body) == interrupted
+    monkeypatch.setattr(writes, "_json", save)
+    h.until(lambda: all(row["joined"] for row in h.service.router_workers.snapshot()))
+    h.stop()
+    h.start()
+    state = h.read(instance, run)
+    written = len(watched)
+    h.service.router_workers.observation_timeout = 2
+    retry = finished_apply(h, endpoint, body)
+    assert h.read(instance, run) == state and len(watched) == written
+    assert retry["continuation"]["observed_at"] != observation["observed_at"]
+    conflict = h.http.post(endpoint, json=body | {"continue_after_apply": False})
+    assert (
+        conflict.status_code == 409 and conflict.json()["code"] == "request_id_reused"
+    )
+    other = draft(h, files)
+    conflict = h.http.post(f"/api/v1/router/drafts/{other}/apply", json=body)
+    assert (
+        conflict.status_code == 409 and conflict.json()["code"] == "request_id_reused"
+    )
+    if window == "accepted":
+        assert retry["continuation"]["accept_receipt"] == accepted[0]
+        assert retry["continuation"]["status"] == "accepted"
+        observed = h.observe(
+            accepted[0]["request_id"], instance_id=instance, run_id=run
+        )
+        assert observed.json()["core_receipt"] == accepted[0]
+    elif window in {"publish", "submit_receipt"}:
+        repaired = h.post(
+            "repair-publication", {"home": "default", "instance_id": instance}
+        )
+        assert repaired["data"]["status"] == "paused_pending"
+        assert "continuation" not in repaired["data"]
+        if window == "submit_receipt":
+            assert len(watched) == written and h.read(instance, run) == state
+    staged = h.read(instance, run)
+    later = apply(h, other, instance, run, staged["state_version"])
+    assert later.status_code == 200, later.text
+    written = len(watched)
+    publication = h.http.get(
+        f"/api/v1/router/publications/{instance}",
+        params={"home": "default", "request_id": body["request_id"]},
+    )
+    assert publication.status_code == 200, publication.text
+    retained = publication.json()["completed"]
+    assert retained["request_id"] == body["request_id"]
+    assert (
+        retained["continuation"]["submit_receipt"]["request_id"] == body["request_id"]
+    )
+    if window == "accepted":
+        assert retained["continuation"]["accept_receipt"] == accepted[0]
+    final = h.read(instance, run)
+    assert len(watched) == written and final["count"] == 1
+    assert not (project / "archive.txt").exists()
+    assert sum(r["operation"] == "accept_revision" for r in final["controls"]) == (
+        1 if window == "accepted" else 0
+    )
+
+
+def test_opt_in_refuses_id_from_an_earlier_run(router_harness, workflow_files):
+    h = router_harness
+    workflow, project = h.flow(pause=True)
+    instance = h.create(workflow, project)
+    old_run = h.start_run(instance, mode="live")["run_id"]
+    h.settled(instance, old_run, "paused")
+    stopped = h.send(h.request("cancel_run", instance, old_run))
+    h.settled(instance, old_run, "cancelled")
+    h.until(lambda: all(row["joined"] for row in h.service.router_workers.snapshot()))
+    run = h.start_run(instance, mode="live")["run_id"]
+    before = h.settled(instance, run, "paused")
+    identity = draft(h, expanded(workflow_files(pause=True)))
+    h.stop()
+    h.start()
+    h.service.router_workers.observation_timeout = 2
+    response = h.http.post(
+        f"/api/v1/router/drafts/{identity}/apply",
+        json=opt_in_body(instance, run, before["state_version"])
+        | {"request_id": stopped["request_id"]},
+    )
+    assert (
+        response.status_code == 409 and response.json()["code"] == "request_id_reused"
+    )
+    assert h.read(instance, run) == before
+    assert not (workflow / "archive.py").exists()
 
 
 def test_pause_prevalidate_publish_submit_leaves_explicit_continuation(
@@ -939,7 +1351,7 @@ def test_default_apply_202_repeat_observes_one_call_and_durable_paused_pending(
         initial = first.json()["data"]["observation"]
         assert initial["request_id"] == body["request_id"]
         assert initial["phase"] == "call_active" and initial["core_receipt"] is None
-        second = h.http.post(endpoint, json=body)
+        second = h.http.post(endpoint, json=body | {"continue_after_apply": False})
         assert second.status_code == 202, second.text
         repeat = second.json()["data"]["observation"]
         assert repeat["request_id"] == initial["request_id"]
