@@ -446,6 +446,14 @@ class RouterWorkers:
                 "result": copy.deepcopy(result),
             }
 
+    def wait_receipt(self, call):
+        """Wait for a settled Core receipt or physical return, never for the run."""
+        while not call.done.is_set() and (call.receipt or {}).get("status") not in {
+            "applied",
+            "refused",
+        }:
+            call.done.wait(0.01)
+
     def wait_observation(self, call):
         call.done.wait(self.observation_timeout)
         return self.observe(call.home, call.request["request_id"])

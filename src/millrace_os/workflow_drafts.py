@@ -49,6 +49,7 @@ COMPLETED = (
 FILE_READ_LIMIT = 1048576  # base64 characters of one draft-file read
 FILE_READ_BYTES = 3 * (FILE_READ_LIMIT // 4)  # the raw bytes that encode within it
 APPLY_FORMAT = "millrace-os-apply-intent/v1"
+PROGRESS_WAIT = 1.0  # seconds to look for revised work after exact acceptance
 
 
 def _name(raw):
@@ -621,6 +622,7 @@ class WorkflowDrafts:
             "request_id": request_id,
             "continue_after_apply": continue_after_apply,
         }
+        self._publication(home, instance_id)
         saved = self._read_apply(home, request_id)
         if saved is not None:
             return self._reobserve_apply(intent, saved)
@@ -669,11 +671,19 @@ class WorkflowDrafts:
             self._save_apply(saved, create=True)
             if reason is not None:
                 return self._observe_apply(saved)
-            return self._stage_apply(saved, before)
+            completed, call, failure = self._stage_apply(saved, before)
         finally:
             release()
+        if completed is not None:
+            return completed
+        # Exact acceptance is settled, so publication admission is already open.
+        # The continued execution keeps its own foreground owner.
+        if call is not None:
+            self._await_progress(call, saved)
+        return self._observe_apply(saved, failure=failure)
 
     def _stage_apply(self, saved, before):
+        """Publish, then return (ordinary result, accept call, opt-in failure)."""
         intent = saved["intent"]
         home, instance_id, run_id, draft_id, request_id = (
             intent[key]
@@ -708,16 +718,22 @@ class WorkflowDrafts:
             _json(folder / "in-progress.json", record)
             completed = self._publish(record, saved, opt_in=opt_in)
             if not opt_in:
-                return completed
-            self._continue_apply(saved, before)
+                return completed, None, None
+            return None, self._continue_apply(saved, before), None
         except (RouterUnavailable, OSError) as exc:
             if not opt_in:
                 raise
             reason = (
                 exc.code if isinstance(exc, RouterUnavailable) else "publication_io"
             )
-            return self._observe_apply(saved, failure=reason)
-        return self._observe_apply(saved)
+            if saved["accept"] is None:
+                # Best effort: the original reason should outlive this service.
+                saved["reason"] = reason
+                try:
+                    self._save_apply(saved)
+                except (RouterUnavailable, OSError):
+                    pass
+            return None, None, reason
 
     def _publish(self, record, saved=None, *, opt_in=False):
         home, instance_id, run_id = (
@@ -870,6 +886,9 @@ class WorkflowDrafts:
             saved = self._read_apply(home, record["request_id"])
             if saved is not None:
                 self._check_apply_target(record, saved["intent"])
+                if saved["intent"]["continue_after_apply"]:
+                    # Saved only once staging completes; repair never accepts.
+                    saved["reason"] = "accept_not_dispatched"
                 _, completed = self._publication_records(
                     home, instance_id, record["request_id"]
                 )
@@ -1039,9 +1058,46 @@ class WorkflowDrafts:
         else:
             saved["reason"] = reason
         self._save_apply(saved)
-        if saved["accept"] is not None:
-            # Only the original uninterrupted Apply can dispatch this exact body.
-            self.client.execute_request(record["home"], saved["accept"])
+        if saved["accept"] is None:
+            return None
+        # Only the original uninterrupted Apply can dispatch this exact body. Core
+        # keeps executing inside the accepting call, so it needs the same tracked
+        # foreground owner as an explicit accept_revision. This Apply already holds
+        # publication admission and keeps it until the exact receipt is settled.
+        try:
+            call = self.workers.submit(
+                record["home"], saved["accept"], bypass_guard=True
+            )
+        except RouterUnavailable:
+            # Refused before any owner existed: Core never saw this request.
+            saved.update(accept=None, reason="accept_not_dispatched")
+            self._save_apply(saved)
+            return None
+        self.workers.wait_receipt(call)
+        return call
+
+    def _await_progress(self, call, saved):
+        """Briefly look for revised work; never wait for the run to finish."""
+        intent = saved["intent"]
+        deadline = time.monotonic() + PROGRESS_WAIT
+        while (
+            (call.receipt or {}).get("action") == "revision_accepted"
+            and not call.done.is_set()
+            and time.monotonic() < deadline
+        ):
+            try:
+                run = self._checked_run(
+                    intent["home"], intent["instance_id"], intent["run_id"]
+                )
+            except (OSError, RouterUnavailable):
+                return  # the observation reports what remains unreadable
+            if (
+                run.get("run_gate") is not None
+                or run["status"] in TERMINAL
+                or self._revision_progress(call.receipt, run) is not None
+            ):
+                return
+            call.done.wait(0.02)
 
     def _accept_blocker(self, record, before, run):
         if run["status"] in TERMINAL or run.get("cancel_requested") is not False:
@@ -1162,7 +1218,8 @@ class WorkflowDrafts:
             step = (
                 "Verify and reconcile the exact writer before repair or continuation."
             )
-        elif progress is not None and completed is None:
+        elif progress is not None:
+            # Even beside a completed record, this marker blocks later work.
             step = "Inspect the publication and writers before repair-publication."
         else:
             step = (
@@ -1280,7 +1337,12 @@ class WorkflowDrafts:
         }
 
     def publication_status(self, home, instance_id, request_id):
-        """Read the exact publication, including durable opt-in observations."""
+        """Read the exact publication, including durable opt-in observations.
+
+        Target validation precedes any evidence read, so a malformed target is
+        never reported as damaged or mismatched publication evidence.
+        """
+        self._publication(home, instance_id)
         saved = self._read_apply(home, request_id)
         if saved is not None and saved["intent"]["continue_after_apply"]:
             intent = saved["intent"]
