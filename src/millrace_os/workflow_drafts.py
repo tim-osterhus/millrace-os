@@ -17,7 +17,7 @@ from pathlib import Path, PurePosixPath
 
 from .contracts import DraftApplyInput, DraftFile, DraftRead, strict_json
 from .paths import ensure_directory, open_new_file, validate_file_target
-from .router_client import RouterUnavailable, request_digest
+from .router_client import FIRST_POLL, MAX_POLL, RouterUnavailable, request_digest
 
 __all__ = ["WorkflowDrafts"]
 
@@ -49,7 +49,7 @@ COMPLETED = (
 FILE_READ_LIMIT = 1048576  # base64 characters of one draft-file read
 FILE_READ_BYTES = 3 * (FILE_READ_LIMIT // 4)  # the raw bytes that encode within it
 APPLY_FORMAT = "millrace-os-apply-intent/v1"
-PROGRESS_WAIT = 1.0  # seconds to look for revised work after exact acceptance
+PROGRESS_WAIT = 1.0  # seconds a short continued run may take to settle in the report
 
 
 def _name(raw):
@@ -415,12 +415,14 @@ class WorkflowDrafts:
             # Repair is an explicit intent to complete this recorded operation.
             # A known queued receipt is observed rather than replayed.
             result = self.client.execute_request(home, request)
+        delay = FIRST_POLL
         while True:
             if not _receipt_matches(result, request):
                 raise RouterUnavailable("publication_receipt_mismatch", 409)
             if result.get("status") != "queued":
                 return result
-            time.sleep(0.02)
+            time.sleep(delay)
+            delay = min(delay * 2, MAX_POLL)
             observed = self.client.receipt(
                 home,
                 request["request_id"],
@@ -461,6 +463,7 @@ class WorkflowDrafts:
         return receipt
 
     def _quiescent(self, home, instance_id, run_id):
+        delay = FIRST_POLL
         while True:
             run = self.client.inspect_run(home, instance_id, run_id)
             if (
@@ -475,7 +478,8 @@ class WorkflowDrafts:
             # Unknown/effective live writers require explicit reconciliation.
             if not run.get("inflight_invocations"):
                 raise RouterUnavailable("publication_writer_unresolved", 409)
-            time.sleep(0.02)
+            time.sleep(delay)
+            delay = min(delay * 2, MAX_POLL)
         self.workers.wait_group(
             home, instance_id, exclude_thread=threading.current_thread()
         )
@@ -679,7 +683,7 @@ class WorkflowDrafts:
         # Exact acceptance is settled, so publication admission is already open.
         # The continued execution keeps its own foreground owner.
         if call is not None:
-            self._await_progress(call, saved)
+            call.done.wait(PROGRESS_WAIT)
         return self._observe_apply(saved, failure=failure)
 
     def _stage_apply(self, saved, before):
@@ -1075,29 +1079,6 @@ class WorkflowDrafts:
             return None
         self.workers.wait_receipt(call)
         return call
-
-    def _await_progress(self, call, saved):
-        """Briefly look for revised work; never wait for the run to finish."""
-        intent = saved["intent"]
-        deadline = time.monotonic() + PROGRESS_WAIT
-        while (
-            (call.receipt or {}).get("action") == "revision_accepted"
-            and not call.done.is_set()
-            and time.monotonic() < deadline
-        ):
-            try:
-                run = self._checked_run(
-                    intent["home"], intent["instance_id"], intent["run_id"]
-                )
-            except (OSError, RouterUnavailable):
-                return  # the observation reports what remains unreadable
-            if (
-                run.get("run_gate") is not None
-                or run["status"] in TERMINAL
-                or self._revision_progress(call.receipt, run) is not None
-            ):
-                return
-            call.done.wait(0.02)
 
     def _accept_blocker(self, record, before, run):
         if run["status"] in TERMINAL or run.get("cancel_requested") is not False:

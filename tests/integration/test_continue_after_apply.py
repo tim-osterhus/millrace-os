@@ -1,6 +1,8 @@
 """Ownership, admission and status of execution continued by an opted-in Apply."""
 
 import json
+import threading
+import time
 from uuid import uuid4
 
 import pytest
@@ -47,15 +49,26 @@ def accepts(state):
     return [r for r in state["controls"] if r["operation"] == "accept_revision"]
 
 
+def running(h, instance, run, node):
+    """Wait until the named node is the one physically executing."""
+
+    def current():
+        state = h.read(instance, run)
+        active = state["inflight_invocations"]
+        return state if active and state["invocations"][-1]["node"] == node else None
+
+    return h.until(current)
+
+
 def test_running_continuation_is_foreground_and_allows_another_live_edit(
     continued, workflow_files
 ):
     h, workflow, project, instance, run, endpoint, body = continued
     first = finished_apply(h, endpoint, body)["continuation"]
     assert first["status"] == "progress_observed", first
-    assert first["progress"]["node"] == "archive"
-    active = h.read(instance, run)
-    assert active["inflight_invocations"], "the revised node must still be running"
+    # The revised route may be seen before the node it reserves.
+    assert first["progress"]["node"] in {"review", "archive"}
+    active = running(h, instance, run, "archive")
 
     # The execution has its own owner, which reports that it is still active.
     observed = h.http.get(
@@ -90,8 +103,8 @@ def test_running_continuation_is_foreground_and_allows_another_live_edit(
     (project / "first.finish").touch()
     second = finished_apply(h, second_endpoint, again)["continuation"]
     assert second["status"] == "progress_observed", second
-    assert second["progress"]["node"] == "extra"
-    assert h.read(instance, run)["inflight_invocations"]
+    assert second["progress"]["node"] in {"archive", "extra"}
+    running(h, instance, run, "extra")
     (project / "second.finish").touch()
     final = h.settled(instance, run, "succeeded")
     for name in ("first", "second"):
@@ -283,3 +296,54 @@ def test_completed_apply_with_leftover_marker_names_repair(
     assert (after["status"], after["reason"]) == ("blocked", "accept_not_dispatched")
     assert "repair-publication" not in after["next_step"]
     assert not accepts(h.read(instance, run))
+
+
+def test_waiting_apply_backs_off_and_reads_one_projection(
+    router_harness, workflow_files, monkeypatch
+):
+    h = router_harness
+    workflow, project = h.flow(wait=True)
+    instance = h.create(workflow, project)
+    run = h.start_run(instance, mode="live")["run_id"]
+    active = running(h, instance, run, "work")
+    client, drafts = h.service.router_client, h.service.workflow_drafts
+    waiting, polls, inspect = drafts._quiescent, [], client.inspect_run
+
+    def quiescent(*args):
+        thread = threading.get_ident()
+        monkeypatch.setattr(
+            client,
+            "inspect_run",
+            lambda *a: (
+                polls.append(time.monotonic())
+                if threading.get_ident() == thread
+                else None,
+                inspect(*a),
+            )[1],
+        )
+        return waiting(*args)
+
+    monkeypatch.setattr(drafts, "_quiescent", quiescent)
+    body = opt_in_body(instance, run, active["state_version"])
+    identity = draft(h, expanded(workflow_files(wait=True)))
+    endpoint = f"/api/v1/router/drafts/{identity}/apply"
+    assert h.http.post(endpoint, json=body).status_code == 202
+    h.until(lambda: polls)
+    time.sleep(1)
+    assert 3 <= len(polls) <= 9  # every 20 ms would be up to 50 full replays
+    (project / "release").touch()
+    finished_apply(h, endpoint, body)
+
+    state, reads = h.settled(instance, run, "succeeded"), []
+    monkeypatch.setattr(client, "inspect_run", inspect)
+    whole = client.inspect_instance
+    monkeypatch.setattr(
+        client, "inspect_instance", lambda *a: (reads.append(a), whole(*a))[1]
+    )
+    accepted = accepts(state)[0]
+    found = client.receipt(
+        "default", accepted["request_id"], instance_id=instance, run_id=run
+    )
+    assert found == accepted and not reads
+    assert client.receipt("default", "0" * 32, instance_id=instance, run_id=run) is None
+    assert len(reads) == 1

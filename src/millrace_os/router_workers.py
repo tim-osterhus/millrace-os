@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
 from .contracts import Error, RouterCallObservation, RouterCallObservationV2
-from .router_client import RouterUnavailable, request_digest
+from .router_client import FIRST_POLL, MAX_POLL, RouterUnavailable, request_digest
 
 __all__ = ["RouterWorkers"]
 
@@ -249,6 +249,7 @@ class RouterWorkers:
     def _watch(self, call):
         if call.request.get("format") != "millrace-router-request/v2":
             return
+        delay = FIRST_POLL
         while not call.done.is_set() or (
             call.request["operation"] == "start_run"
             and call.receipt is not None
@@ -272,9 +273,10 @@ class RouterWorkers:
             except RouterUnavailable:
                 pass
             if call.done.is_set():
-                time.sleep(0.02)
+                time.sleep(delay)
             else:
-                call.done.wait(0.02)
+                call.done.wait(delay)
+            delay = min(delay * 2, MAX_POLL)
 
     def _observation(self, call, *, version=1, receipt=_CACHED):
         phase = (

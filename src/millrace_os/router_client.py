@@ -15,6 +15,8 @@ __all__ = ["RouterClient", "RouterUnavailable", "request_digest"]
 INSPECTION_CONTRACT = "millrace-router-inspection/v1"
 WORKFLOW_VIEWS_CONTRACT = "millrace-workflow-views/v1"
 HOMES_PAGE = 50
+# Every inspection replays history, so waits start quickly and then back off.
+FIRST_POLL, MAX_POLL = 0.02, 0.25  # seconds
 # Statuses of the Plus output helper's typed refusals; any other code is 409.
 OUTPUT_STATUS = {
     "invalid_output_record": 422,
@@ -145,13 +147,15 @@ class RouterClient:
             return copy.deepcopy(items[0]) if items else None
         if instance_id is None:
             return None
-        projections = []
-        if run_id is not None:
-            projections.append(self.inspect_run(home, instance_id, run_id))
         # Start is an instance-targeted control whose applied receipt contains
         # the newly generated run ID. Its row remains in instance controls.
-        projections.append(self.inspect_instance(home, instance_id))
-        for data in projections:
+        # Each projection replays its whole history, so read the second only if needed.
+        for target in (run_id, None) if run_id is not None else (None,):
+            data = (
+                self.inspect_instance(home, instance_id)
+                if target is None
+                else self.inspect_run(home, instance_id, target)
+            )
             for receipt in data.get("controls", []):
                 if receipt.get("request_id") == request_id:
                     return copy.deepcopy(receipt)
