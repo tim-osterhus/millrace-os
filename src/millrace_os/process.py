@@ -84,6 +84,8 @@ def holds_lock(path: Path) -> bool:
 
     A lock belongs to the open file that took it. Locking that file again succeeds
     and changes nothing, while another holder makes any other open file refuse.
+    Only ask about a file that its users lock as soon as they open it: one that is
+    open here but still unlocked takes the free lock and keeps it until it closes.
     """
     try:
         wanted = os.stat(path)

@@ -223,11 +223,13 @@ class RouterWorkers:
             return []
         if not self.client.holds_controller(call.home, call.instance_id):
             return []
-        return [
+        runs = [
             (call.home, call.instance_id, run["id"])
             for run in self.client.inspect_instance(call.home, call.instance_id)["runs"]
             if run["status"] in {"ready", "running", "paused"}
         ]
+        # A call that returned had already released the controller.
+        return [] if call.done.is_set() else runs
 
     def own_run(self):
         """Claim the current call's run before its first effect.
@@ -710,13 +712,14 @@ class RouterWorkers:
                 # The holder supervises every process that a command started, also
                 # after the command itself exited.
                 here = self.client.holds_controller(home, instance_id)
-                executing = here and bool(run.get("inflight_invocations"))
+                # It starts a ready run at once; a paused one only finishes commands.
+                executing = here and (
+                    run["status"] != "paused" or bool(run.get("inflight_invocations"))
+                )
                 for position, row in enumerate(run.get("controls", [])):
                     request_id = row["request_id"]
                     call = local.get((home, request_id))
-                    own = (
-                        call is not None and row.get("request_digest") == call.digest
-                    )
+                    own = call is not None and row.get("request_digest") == call.digest
                     if (
                         own
                         and not here
@@ -747,11 +750,7 @@ class RouterWorkers:
                 if undecided:
                     unsettled = True
                     continue
-                if (
-                    continued > own_stop
-                    and not own_continuation
-                    and not executing
-                ):
+                if continued > own_stop and not own_continuation and not executing:
                     # Another service continued the run after this service's last
                     # stop. Unless a call here executes it, a signal here must not
                     # stop that work.
@@ -792,19 +791,22 @@ class RouterWorkers:
                 elif run.get("inflight_invocations"):
                     unsettled = True
                     inflight = run["inflight_invocations"]
-                    if (
-                        stop.joined
-                        and not here
-                        and recovered.get(target) != inflight
-                        and self.client.controller_is_gone(
-                            home, instance_id, run_id, run["state_version"]
-                        )
-                    ):
-                        # Its controller died after it applied this stop. The next
-                        # one records the interrupted command as uncertain.
-                        send(target)
-                        if requested[target] is not stop:
-                            recovered[target] = inflight
+                    try:
+                        if (
+                            stop.joined
+                            and not here
+                            and recovered.get(target) != inflight
+                            and self.client.controller_is_gone(
+                                home, instance_id, run_id, run["state_version"]
+                            )
+                        ):
+                            # Its controller died after it applied this stop. The
+                            # next one records the interrupted command as uncertain.
+                            send(target)
+                            if requested[target] is not stop:
+                                recovered[target] = inflight
+                    except Exception as exc:
+                        read_unsettled(exc, target)  # the next pass tries again
                 elif not run.get("quiescent"):
                     # Retained uncertain writers are Core truth, not live OS
                     # workers to invent or kill. They remain visible on restart.

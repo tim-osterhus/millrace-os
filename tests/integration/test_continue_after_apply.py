@@ -1,5 +1,6 @@
 """Ownership, admission and status of execution continued by an opted-in Apply."""
 
+import errno
 import fcntl
 import json
 import os
@@ -773,6 +774,64 @@ def test_shutdown_stops_a_run_hosted_by_an_earlier_pause(hosted, control, cancel
     assert state["quiescent"] and not state["inflight_invocations"]
 
 
+@pytest.mark.parametrize("control", ["start", "accept"])
+def test_shutdown_stops_hosted_work_before_its_next_command(
+    hosted, monkeypatch, control
+):
+    """The run is ready, and the holding call is about to execute it."""
+    from millrace.router import controller
+
+    h, _, instance, pause, begin = hosted
+    ready, execute = threading.Event(), threading.Event()
+    engine = controller.run_engine
+
+    def run_engine(*args, **kwargs):
+        if threading.current_thread().name.endswith(pause["request_id"]):
+            ready.set()
+            assert execute.wait(20)
+        return engine(*args, **kwargs)
+
+    if control == "accept":
+        begin["accept_held"] = True
+        run, endpoint, body = begin["accept"]()
+        monkeypatch.setattr(controller, "run_engine", run_engine)
+        begin["serve"].set()
+        assert ready.wait(5)
+        finished_apply(h, endpoint, body)
+    else:
+        monkeypatch.setattr(controller, "run_engine", run_engine)
+        version = h.read(instance)["state_version"]
+        start = h.request(
+            "start_run", instance, version=version, payload={"edit_mode": "live"}
+        )
+        h.service.router_workers.submit("default", pause, bypass_guard=True)
+        assert begin["entered"].wait(5)
+        h.send(start, wait=False)
+        begin["serve"].set()
+        assert ready.wait(5)
+        run = h.send(start)["run_id"]
+    h.until(lambda: active_calls(h) == [pause["request_id"]])
+    client = h.service.router_client
+    before = client.inspect_run("default", instance, run)
+    assert before["status"] in {"ready", "running"}
+    assert not before["inflight_invocations"]
+    stops = len(controls(before, "pause_run"))
+    h.service.request_shutdown()
+
+    def stopped():
+        state = client.inspect_run("default", instance, run)
+        return len(controls(state, "pause_run")) > stops
+
+    try:
+        h.until(stopped)
+    finally:
+        execute.set()
+    h.service.stop()
+    state = client.inspect_run("default", instance, run)
+    assert state["status"] == "paused"
+    assert len(state["invocations"]) == len(before["invocations"])
+
+
 EXECUTE = """
 import json, pathlib, sys
 from millrace_plus.router.control import execute_request
@@ -1410,6 +1469,39 @@ def test_shutdown_ends_when_the_controller_dies_after_its_pause(
     state = client.inspect_run("default", instance, run)
     assert applied(3) and not state["inflight_invocations"]
     assert state["invocations"][-1]["status"] == "uncertain"
+
+
+def test_failed_controller_probe_does_not_end_the_drain(foreign, monkeypatch):
+    h, project, instance, run, other = foreign
+    client, workers = h.service.router_client, h.service.router_workers
+    gone, failed = client.controller_is_gone, threading.Event()
+
+    def fail_once(*args):
+        if not failed.is_set():
+            failed.set()
+            raise OSError(errno.EMFILE, "too many open files")
+        return gone(*args)
+
+    monkeypatch.setattr(client, "controller_is_gone", fail_once)
+    applying = threading.Event()
+    local = {
+        "format": "millrace-os-local-request/v1",
+        "operation": "apply",
+        "instance_id": instance,
+        "run_id": run,
+        "request_id": uuid4().hex,
+    }
+    workers.submit("default", local, operation=lambda: applying.wait(20))
+    h.service.request_shutdown()
+    assert failed.wait(5)
+    time.sleep(0.2)
+    assert h.service._shutdown_thread.is_alive()
+    (project / "release").touch()
+    assert other.wait(20) == 0
+    applying.set()
+    h.service.stop()
+    [pause] = controls(client.inspect_run("default", instance, run), "pause_run")
+    assert pause["status"] == "applied"
 
 
 def test_shutdown_stops_work_that_outlives_its_command(router_harness, workflow_files):
