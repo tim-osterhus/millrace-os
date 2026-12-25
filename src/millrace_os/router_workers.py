@@ -30,6 +30,9 @@ FOREGROUND = {
 }
 # Controls of an existing run that can let its work continue after a stop.
 CONTINUES = FOREGROUND - {"start_run", "recover_run"}
+# A live controller polls its queue many times a second. A control that stays queued
+# this many seconds has lost its controller, and only a new one can settle it.
+ABANDONED_AFTER = 5.0
 
 
 _CACHED = object()
@@ -82,6 +85,7 @@ class RouterWorkers:
         self._closing = False
         self._sealed = False
         self._closing_calls = {}
+        self._returned_queued = {}
         self._cancel = threading.Event()
         self.admission_guard = None
 
@@ -154,9 +158,6 @@ class RouterWorkers:
                 c.group == group
                 and c.slot == slot
                 and not (slot == "stop" and self._settled(c))
-                # Returned while still queued. It holds no controller, and a later
-                # control may be what lets a new controller settle it.
-                and not (c.request["operation"] in CONTINUES and c.done.is_set())
                 for c in active
             ):
                 raise RouterUnavailable("router_busy", 429)
@@ -281,6 +282,9 @@ class RouterWorkers:
             call.receipt = copy.deepcopy(receipt)
             call.instance_id = receipt.get("instance_id") or call.instance_id
             call.run_id = receipt.get("run_id") or call.run_id
+            if call.request["operation"] == "start_run" and self._settled(call):
+                # A holding call first hears of starts that others queued earlier.
+                call.run_id = receipt.get("run_id")
         self._release(call)
 
     def _run(self, call, operation):
@@ -324,6 +328,15 @@ class RouterWorkers:
             )
         finally:
             self._release(call)
+            if (
+                call.request["operation"] in CONTINUES
+                and (call.receipt or {}).get("status") == "queued"
+            ):
+                # Another controller has yet to apply it. Only shutdown reads this.
+                with self._lock:
+                    self._returned_queued[id(call)] = call
+                    for old in list(self._returned_queued)[:-128]:
+                        del self._returned_queued[old]
             call.finished_at = time.monotonic()
             call.done.set()
 
@@ -331,10 +344,8 @@ class RouterWorkers:
         if call.request.get("format") != "millrace-router-request/v2":
             return
         delay = FIRST_POLL
-        # Work that another controller has yet to begin keeps this call unjoined, so
-        # a later shutdown still knows about it.
         while not call.done.is_set() or (
-            call.request["operation"] in CONTINUES | {"start_run"}
+            call.request["operation"] == "start_run"
             and call.receipt is not None
             and call.receipt.get("status") == "queued"
         ):
@@ -583,6 +594,7 @@ class RouterWorkers:
                 raise RouterUnavailable("router_busy", 429)
             self._closing = self._sealed = False
             self._closing_calls.clear()
+            self._returned_queued.clear()
             self._cancel.clear()
 
     def request_shutdown(self, *, cancel=False):
@@ -601,9 +613,20 @@ class RouterWorkers:
             if cancel:
                 self._cancel.set()
 
+    @staticmethod
+    def _names_owned_run(call):
+        """Whether shutdown has to look at the run that this call names."""
+        return (
+            call.slot != "stop" and call.owns_run and call.instance_id and call.run_id
+        )
+
     def drain(self):
         """Resolve queued starts, stop their runs, and seal final ingress atomically."""
         requested = {}
+        with self._lock:
+            undecided = list(self._returned_queued.values())
+        pending = []  # continuations that were still queued when shutdown looked
+        queued_since = {}
         read_failures = set()
 
         def read_unsettled(exc, target):
@@ -655,6 +678,20 @@ class RouterWorkers:
                 except Exception as exc:
                     unsettled |= read_unsettled(exc, target)
                 unsettled |= (stop.receipt or {}).get("status") == "queued"
+            for call in list(undecided):
+                try:
+                    refresh(call)
+                except Exception as exc:
+                    if read_unsettled(exc, (call.home, call.instance_id, call.run_id)):
+                        unsettled = True
+                        continue
+                else:
+                    if not self._settled(call):
+                        pending.append(call)
+                # A settled one already belongs to the controller that applied it.
+                undecided.remove(call)
+            tracked += pending
+            local.update({(c.home, c.request["request_id"]): c.digest for c in pending})
             checked_targets = set()
             # Runs that only a holding call executes. Once it returns, another
             # service may resume them, so earlier evidence never carries over.
@@ -664,14 +701,11 @@ class RouterWorkers:
                     hosted.update(dict.fromkeys(self._hosted_runs(call)))
                 except Exception as exc:
                     unsettled |= read_unsettled(exc, (call.home, call.instance_id))
-            owned = [
-                (call.home, call.instance_id, call.run_id)
-                for call in tracked
-                if call.slot != "stop"
-                and call.owns_run
-                and call.instance_id
-                and call.run_id
-            ]
+            owned = {}
+            for call in tracked:
+                if self._names_owned_run(call):
+                    key = (call.home, call.instance_id, call.run_id)
+                    owned.setdefault(key, []).append(call)
             for home, instance_id, run_id in dict.fromkeys([*owned, *hosted]):
                 op = "cancel_run" if self._cancel.is_set() else "pause_run"
                 target = (home, instance_id, run_id, op)
@@ -689,9 +723,12 @@ class RouterWorkers:
                 order = {}  # request ID: position, for applied and refused controls
                 own_stop = continued = -1
                 own_continuation = True
+                states = {}
                 for position, row in enumerate(run.get("controls", [])):
                     request_id = row["request_id"]
                     own = row.get("request_digest") == local.get((home, request_id), "")
+                    if own:
+                        states[request_id] = row["status"]
                     if row["status"] == "queued":
                         unsettled |= own  # an admitted control can still take effect
                         continue
@@ -711,6 +748,21 @@ class RouterWorkers:
                     # stop. Unless a command in this very state is a child of this
                     # process, a signal here must not stop that work.
                     continue
+                # A continuation makes the run this service's work only once Core
+                # applies it. Refused or still pending, it may name a foreign run.
+                claims = set()
+                for call in owned.get((home, instance_id, run_id), []):
+                    other = call.request["operation"] not in CONTINUES
+                    status = states.get(call.request["request_id"])
+                    claims.add("applied" if other and status is None else status)
+                if (home, instance_id, run_id) not in hosted and (
+                    "applied" not in claims
+                ):
+                    since = queued_since.setdefault(target[:3], time.monotonic())
+                    if "queued" not in claims or (
+                        time.monotonic() - since < ABANDONED_AFTER
+                    ):
+                        continue
                 stop = requested.get(target)
                 if stop is not None and (
                     order.get(stop.request["request_id"], continued) < continued
@@ -766,7 +818,7 @@ class RouterWorkers:
                         "cancel_run" if self._cancel.is_set() else "pause_run",
                     )
                     for c in self._closing_calls.values()
-                    if c.owns_run and c.instance_id and c.run_id
+                    if self._names_owned_run(c)
                 }
                 if (
                     not unsettled
