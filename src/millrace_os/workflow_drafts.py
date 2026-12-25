@@ -50,6 +50,8 @@ FILE_READ_LIMIT = 1048576  # base64 characters of one draft-file read
 FILE_READ_BYTES = 3 * (FILE_READ_LIMIT // 4)  # the raw bytes that encode within it
 APPLY_FORMAT = "millrace-os-apply-intent/v1"
 PROGRESS_WAIT = 1.0  # seconds a short continued run may take to settle in the report
+CONTROLLER_WAIT = 30.0  # seconds another service's paused controller may take to exit
+CONTROL_ATTEMPTS = 3  # distinct requests when a closing controller refuses one
 
 
 def _name(raw):
@@ -432,6 +434,50 @@ class WorkflowDrafts:
             if observed is not None:
                 result = observed
 
+    @staticmethod
+    def _refused(record, operation):
+        """Controls that Core settled as refused, so their effect never happened."""
+        return [
+            receipt
+            for receipt in record["receipts"]
+            if receipt.get("operation") == operation
+            and receipt.get("status") == "refused"
+        ]
+
+    def _admit(self, record, field, operation, version=None, *, repair=False):
+        """Settle one control, replacing a request that Core definitively refused.
+
+        Core never replays a settled request ID. Its closing controller refuses new
+        work for good, marked `retryable`, so the same step needs a new ID. Repair
+        has just revalidated the step and may also replace one earlier refusal.
+        """
+        for attempt in range(CONTROL_ATTEMPTS):
+            try:
+                self._control(record, field, operation, version)
+                return
+            except RouterUnavailable as exc:
+                refused = self._refused(record, operation)
+                if (
+                    exc.code != "publication_core_refused"
+                    or attempt + 1 == CONTROL_ATTEMPTS
+                    or not refused
+                    or refused[-1]["request_id"] != record[field]["request_id"]
+                    or not (
+                        refused[-1].get("retryable") is True
+                        or (repair and attempt == 0)
+                    )
+                ):
+                    raise
+            if version is None:
+                time.sleep(MAX_POLL)  # a stop may address a run that still executes
+            else:
+                current = self._cleared(
+                    record["home"], record["instance_id"], record["run_id"]
+                )
+                if current["state_version"] != version or current["status"] in TERMINAL:
+                    raise RouterUnavailable("stale_state_version", 409)
+            record[field] = None
+
     def _control(self, record, field, operation, version=None):
         folder = self._publication(record["home"], record["instance_id"])
         request = record[field]
@@ -442,6 +488,7 @@ class WorkflowDrafts:
                 record["run_id"],
                 record["request_id"]
                 if operation == "submit_revision"
+                and not self._refused(record, operation)
                 else uuid.uuid4().hex,
                 version,
             )
@@ -483,7 +530,26 @@ class WorkflowDrafts:
         self.workers.wait_group(
             home, instance_id, exclude_thread=threading.current_thread()
         )
-        return self.client.inspect_run(home, instance_id, run_id)
+        return self._cleared(home, instance_id, run_id)
+
+    def _cleared(self, home, instance_id, run_id):
+        """Wait until no service's controller remains, then read the settled run.
+
+        `wait_group` joins only this service's calls. Core can already report a
+        quiescent run while another service's controller is still closing, and that
+        controller refuses every later submit.
+        """
+        delay, deadline = FIRST_POLL, time.monotonic() + CONTROLLER_WAIT
+        while True:
+            run = self.client.inspect_run(home, instance_id, run_id)
+            if self.client.controller_is_clear(
+                home, instance_id, run_id, run["state_version"]
+            ):
+                return run
+            if time.monotonic() >= deadline:
+                raise RouterUnavailable("publication_controller_busy", 409)
+            time.sleep(delay)
+            delay = min(delay * 2, MAX_POLL)
 
     def _intent_path(self, home, request_id):
         self._folder(request_id)
@@ -600,7 +666,7 @@ class WorkflowDrafts:
         if saved["intent"] != intent:
             raise RouterUnavailable("request_id_reused", 409)
         if intent["continue_after_apply"]:
-            return self._observe_apply(saved)
+            return self._merged(intent, *self._observe_settled(saved)[2:])
         if saved["staged"] is not None:
             return saved["staged"]
         raise RouterUnavailable("publication_incomplete", 409)
@@ -675,6 +741,8 @@ class WorkflowDrafts:
             self._save_apply(saved, create=True)
             if reason is not None:
                 return self._observe_apply(saved)
+            # From here this call changes the run, so shutdown must stop it.
+            self.workers.own_run()
             completed, call, failure = self._stage_apply(saved, before)
         finally:
             release()
@@ -739,7 +807,7 @@ class WorkflowDrafts:
                     pass
             return None, None, reason
 
-    def _publish(self, record, saved=None, *, opt_in=False):
+    def _publish(self, record, saved=None, *, opt_in=False, repair=False):
         home, instance_id, run_id = (
             record["home"],
             record["instance_id"],
@@ -768,7 +836,7 @@ class WorkflowDrafts:
                     record["receipts"].append(receipt)
                     _json(folder / "in-progress.json", record)
         if not terminal:
-            self._control(record, "pause_request", "pause_run")
+            self._admit(record, "pause_request", "pause_run", repair=repair)
             run = self._quiescent(home, instance_id, run_id)
             terminal = run["status"] in TERMINAL
         request = record["submit_request"]
@@ -778,7 +846,8 @@ class WorkflowDrafts:
             and saved
             and saved["intent"]["continue_after_apply"]
             and request
-            and self._observed_receipt(home, request) is not None
+            and (admitted := self._observed_receipt(home, request)) is not None
+            and admitted.get("status") != "refused"
         ):
             # This submit was already admitted. Verify the published candidate
             # before finishing the marker.
@@ -856,7 +925,9 @@ class WorkflowDrafts:
         if not terminal:
             if published["validation_context"]["run_state_version"] != version:
                 raise RouterUnavailable("stale_state_version", 409)
-            self._control(record, "submit_request", "submit_revision", version)
+            self._admit(
+                record, "submit_request", "submit_revision", version, repair=repair
+            )
         else:
             record["terminal_evidence"] = {
                 "status": current["status"],
@@ -901,7 +972,7 @@ class WorkflowDrafts:
                     self._save_apply(saved)
                     target.unlink()
                     return completed
-            return self._publish(record, saved)
+            return self._publish(record, saved, repair=True)
         finally:
             release()
 
@@ -949,6 +1020,9 @@ class WorkflowDrafts:
             if request != expected or (
                 operation == "submit_revision"
                 and request["request_id"] != record["request_id"]
+                # Only a refusal of the Apply's own ID allows a replacement submit.
+                and record["request_id"]
+                not in {r["request_id"] for r in self._refused(record, operation)}
             ):
                 raise ValueError
 
@@ -1099,9 +1173,14 @@ class WorkflowDrafts:
             "request_id": pause["request_id"],
         }:
             return "apply_gate_unconfirmed"
-        if len(record["receipts"]) != 2:
+        replaced = [
+            *self._refused(record, "pause_run"),
+            *self._refused(record, "submit_revision"),
+        ]
+        settled = [row for row in record["receipts"] if row not in replaced]
+        if len(settled) != 2:
             return "publication_receipt_mismatch"
-        pause_receipt, submit_receipt = record["receipts"]
+        pause_receipt, submit_receipt = settled
         if not (
             _receipt_matches(pause_receipt, pause)
             and pause_receipt.get("status") == "applied"
@@ -1121,7 +1200,7 @@ class WorkflowDrafts:
             and (run.get("pending_revision") or {}).get("candidate_id") == candidate
         ):
             return "pending_candidate_unconfirmed"
-        if run.get("controls") != [*before["controls"], pause_receipt, submit_receipt]:
+        if run.get("controls") != [*before["controls"], *record["receipts"]]:
             return "controls_changed"
         version = submit_receipt.get("state_version")
         if (
@@ -1133,6 +1212,49 @@ class WorkflowDrafts:
         return None
 
     def _observe_apply(self, saved, *, failure=None):
+        """Report from the Apply's own call, whose in-memory intent is current."""
+        return self._merged(
+            saved["intent"], *self._observation(saved, failure=failure)[2:]
+        )
+
+    @staticmethod
+    def _merged(intent, record, continuation):
+        return {
+            **(
+                _public_record(record)
+                or {
+                    key: value
+                    for key, value in intent.items()
+                    if key not in {"continue_after_apply", "state_home"}
+                }
+            ),
+            "continuation": continuation,
+        }
+
+    def _observe_settled(self, saved):
+        """Observe durable evidence, repeating while another call advances it.
+
+        The intent, the markers and Core are separate reads. An intent that is
+        unchanged after all of them describes the same moment as they do. Each
+        Apply saves its intent only a few times, so this ends.
+        """
+        intent = saved["intent"]
+        while True:
+            failure = observed = None
+            try:
+                observed = self._observation(saved)
+            except RouterUnavailable as exc:
+                failure = exc
+            latest = self._read_apply(intent["home"], intent["request_id"])
+            if latest is not None and latest != saved:
+                saved = latest
+                continue
+            if failure is not None:
+                raise failure
+            return observed
+
+    def _observation(self, saved, *, failure=None):
+        """Return (in-progress marker, completed marker, record, continuation)."""
         intent = saved["intent"]
         home, instance_id, run_id, request_id = (
             intent[key] for key in ("home", "instance_id", "run_id", "request_id")
@@ -1147,18 +1269,16 @@ class WorkflowDrafts:
         record = completed or saved["staged"] or progress
         if record is not None:
             self._check_apply_target(record, intent)
-        result = _public_record(record) or {
-            key: value
-            for key, value in intent.items()
-            if key not in {"continue_after_apply", "state_home"}
-        }
         request = saved["accept"]
         receipt = submit = run = None
         reason = failure or saved["reason"]
         if (completed or saved["staged"]) and reason == "publication_incomplete":
-            reason = "accept_not_dispatched"
+            # Staged, but the Apply has not recorded what it did next. It may be
+            # about to accept, or its service may have ended here.
+            reason = "accept_dispatch_unconfirmed"
         status = "blocked"
         if reason in {
+            "accept_dispatch_unconfirmed",
             "publication_incomplete",
             "publication_io",
             "publication_writer_unresolved",
@@ -1202,11 +1322,16 @@ class WorkflowDrafts:
         elif progress is not None:
             # Even beside a completed record, this marker blocks later work.
             step = "Inspect the publication and writers before repair-publication."
+        elif reason == "accept_dispatch_unconfirmed":
+            step = (
+                "Observe again. If no Apply is active, inspect the run before an "
+                "explicit accept."
+            )
         else:
             step = (
                 "Inspect the run and its gates before a new Apply or explicit control."
             )
-        result["continuation"] = {
+        continuation = {
             "status": status,
             "reason": reason,
             "next_step": step,
@@ -1217,7 +1342,7 @@ class WorkflowDrafts:
             "progress": witness,
             "run": self._run_observation(run) if run is not None else None,
         }
-        return result
+        return progress, completed, record, continuation
 
     def _observed_receipt(self, home, request):
         receipt = self.client.receipt(
@@ -1329,14 +1454,12 @@ class WorkflowDrafts:
             intent = saved["intent"]
             if (home, instance_id) != (intent["home"], intent["instance_id"]):
                 raise RouterUnavailable("observation_target_mismatch", 409)
-            observed = self._observe_apply(saved)
-            completed = (
-                observed
-                if observed.get("status") in {"paused_pending", "terminal_files_ready"}
-                else None
-            )
-            progress = observed if completed is None else None
+            progress, completed, record, continuation = self._observe_settled(saved)
+            if completed is None and record is not progress:
+                # A later Apply replaced the marker. The intent retains this one.
+                completed = record
         else:
+            continuation = None
             progress, completed = self._publication_records(
                 home, instance_id, request_id
             )
@@ -1349,4 +1472,5 @@ class WorkflowDrafts:
             "request_id": request_id,
             "in_progress": _public_record(progress),
             "completed": _public_record(completed),
+            "continuation": continuation,
         }

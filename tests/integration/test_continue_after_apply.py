@@ -45,8 +45,21 @@ def continued(router_harness, workflow_files):
             (project / f"{name}.finish").touch()
 
 
+def publication(h, instance, body):
+    response = h.http.get(
+        f"/api/v1/router/publications/{instance}",
+        params={"home": "default", "request_id": body["request_id"]},
+    )
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def controls(state, operation):
+    return [r for r in state["controls"] if r["operation"] == operation]
+
+
 def accepts(state):
-    return [r for r in state["controls"] if r["operation"] == "accept_revision"]
+    return controls(state, "accept_revision")
 
 
 def running(h, instance, run, node):
@@ -160,7 +173,7 @@ def test_service_stop_drains_continued_execution_without_replay(continued):
         params={"home": "default", "request_id": body["request_id"]},
     )
     assert status.status_code == 200, status.text
-    seen = status.json()["completed"]["continuation"]
+    seen = status.json()["continuation"]
     assert seen["accept_receipt"] == first["accept_receipt"]
     h.http.post(endpoint, json=body)
     h.until(lambda: all(r["joined"] for r in h.service.router_workers.snapshot()))
@@ -286,6 +299,10 @@ def test_completed_apply_with_leftover_marker_names_repair(
     monkeypatch.setattr(Path, "unlink", unlink)
     assert seen["accept_request_id"] is None
     assert "repair-publication" in seen["next_step"], json.dumps(seen)
+    both = publication(h, instance, body)
+    assert both["in_progress"]["request_id"] == both["completed"]["request_id"]
+    assert "status" not in both["in_progress"]
+    assert both["completed"]["status"] == "paused_pending"
     repaired = h.post(
         "repair-publication", {"home": "default", "instance_id": instance}
     )
@@ -347,3 +364,266 @@ def test_waiting_apply_backs_off_and_reads_one_projection(
     assert found == accepted and not reads
     assert client.receipt("default", "0" * 32, instance_id=instance, run_id=run) is None
     assert len(reads) == 1
+
+
+@pytest.fixture
+def closing(router_factory, workflow_files, monkeypatch):
+    """One service's controller held at its exit while another service edits.
+
+    Core already reports the run quiescent here, and refuses every new control.
+    """
+    from millrace.router.controller import Controller
+
+    owner = router_factory("owner")
+    held_open, reached = threading.Event(), threading.Event()
+    leave = Controller.release_terminal_hold
+
+    def hold(controller):
+        queue = json.loads(
+            (controller.store.config.state_dir / ".queue.json").read_text()
+        )
+        if queue["state"] == "closing" and not reached.is_set():
+            reached.set()
+            assert held_open.wait(20)
+        return leave(controller)
+
+    monkeypatch.setattr(Controller, "release_terminal_hold", hold)
+    editor = router_factory("editor", homes={"default": owner.home})
+
+    def begin(**options):
+        _, project = owner.flow(**options)
+        instance = owner.create(owner.root / "workflow/workflow", project)
+        run = owner.start_run(instance, mode="live")["run_id"]
+        identity = draft(editor, expanded(workflow_files(**options)))
+        version = owner.read(instance, run)["state_version"]
+        body = opt_in_body(instance, run, version)
+        return project, instance, run, f"/api/v1/router/drafts/{identity}/apply", body
+
+    try:
+        yield owner, editor, begin, reached, held_open
+    finally:
+        held_open.set()
+
+
+def refusals(state, operation):
+    return [r for r in controls(state, operation) if r["status"] == "refused"]
+
+
+def test_apply_waits_for_another_services_closing_controller(closing):
+    owner, editor, begin, reached, leave = closing
+    project, instance, run, endpoint, body = begin(wait=True)
+    owner.until(lambda: (project / "started").exists())
+    body["base_state_version"] = owner.read(instance, run)["state_version"]
+    assert editor.http.post(endpoint, json=body).status_code == 202
+    owner.until(lambda: owner.read(instance, run)["run_gate"])
+    (project / "release").touch()
+    assert reached.wait(5)
+    time.sleep(0.5)
+    waiting = editor.read(instance, run)
+    assert waiting["quiescent"] and not controls(waiting, "submit_revision")
+    leave.set()
+    seen = finished_apply(editor, endpoint, body)["continuation"]
+    assert seen["status"] == "progress_observed", seen
+    final = editor.settled(instance, run, "succeeded")
+    assert [r["status"] for r in final["controls"][-3:]] == ["applied"] * 3
+    assert (project / "archive.txt").read_text() == "archived 42\n"
+
+
+@pytest.mark.parametrize("operation", ["pause_run", "submit_revision"])
+def test_control_refused_by_a_closing_controller_is_replaced(
+    closing, monkeypatch, operation
+):
+    owner, editor, begin, reached, leave = closing
+    waits = operation == "submit_revision"
+    project, instance, run, endpoint, body = begin(wait=waits, pause=not waits)
+    client = editor.service.router_client
+    clear = client.controller_is_clear
+    if waits:
+        owner.until(lambda: (project / "started").exists())
+        # The wait can miss a controller that only just began closing.
+        monkeypatch.setattr(client, "controller_is_clear", lambda *a: True)
+    else:
+        assert reached.wait(5)
+    body["base_state_version"] = owner.read(instance, run)["state_version"]
+    execute = client.execute_request
+
+    def release_after_refusal(home, request, **kwargs):
+        receipt = execute(home, request, **kwargs)
+        if receipt["status"] == "refused":
+            assert receipt["code"] == "busy" and receipt["retryable"] is True
+            monkeypatch.setattr(client, "controller_is_clear", clear)
+            leave.set()
+        return receipt
+
+    monkeypatch.setattr(client, "execute_request", release_after_refusal)
+    assert editor.http.post(endpoint, json=body).status_code in (200, 202)
+    if waits:
+        owner.until(lambda: owner.read(instance, run)["run_gate"])
+        (project / "release").touch()
+    applied = finished_apply(editor, endpoint, body)
+    seen = applied["continuation"]
+    assert seen["accept_receipt"]["status"] == "applied", seen
+    state = editor.read(instance, run)
+    assert len(refusals(state, operation)) == 1
+    assert len(controls(state, operation)) == 2
+    assert len(accepts(state)) == 1
+    submitted = applied["submit_request"]["request_id"]
+    assert (submitted == body["request_id"]) is not waits
+    retained = publication(editor, instance, body)["completed"]
+    assert retained["submit_request"] == applied["submit_request"]
+
+
+def test_repair_replaces_a_refused_submit(closing, monkeypatch):
+    owner, editor, begin, reached, leave = closing
+    project, instance, run, endpoint, body = begin(wait=True)
+    owner.until(lambda: (project / "started").exists())
+    body["base_state_version"] = owner.read(instance, run)["state_version"]
+    client = editor.service.router_client
+    with monkeypatch.context() as patch:
+        patch.setattr(client, "controller_is_clear", lambda *a: True)
+        assert editor.http.post(endpoint, json=body).status_code == 202
+        owner.until(lambda: owner.read(instance, run)["run_gate"])
+        (project / "release").touch()
+        seen = finished_apply(editor, endpoint, body)["continuation"]
+    assert (seen["status"], seen["reason"]) == ("blocked", "publication_core_refused")
+    assert "repair-publication" in seen["next_step"]
+    refused = refusals(editor.read(instance, run), "submit_revision")
+    assert len(refused) == 3  # bounded, and each identity is settled for good
+    leave.set()
+    # A slow repair may answer 202; the publication status reports its completion.
+    editor.post("repair-publication", {"home": "default", "instance_id": instance})
+
+    def repaired():
+        status = publication(editor, instance, body)
+        return status if status["in_progress"] is None else None
+
+    status = editor.until(repaired)
+    assert status["completed"]["status"] == "paused_pending"
+    assert status["continuation"]["reason"] == "accept_not_dispatched"
+    state = editor.read(instance, run)
+    assert refusals(state, "submit_revision") == refused
+    candidate = status["completed"]["candidate_id"]
+    assert state["pending_revision"]["candidate_id"] == candidate
+    assert not accepts(state)
+
+
+def test_controller_wait_is_bounded(closing, monkeypatch):
+    import millrace_os.workflow_drafts as writes
+
+    owner, editor, begin, reached, leave = closing
+    project, instance, run, endpoint, body = begin(wait=True)
+    owner.until(lambda: (project / "started").exists())
+    monkeypatch.setattr(writes, "CONTROLLER_WAIT", 0.2)
+    body["base_state_version"] = owner.read(instance, run)["state_version"]
+    assert editor.http.post(endpoint, json=body).status_code == 202
+    owner.until(lambda: owner.read(instance, run)["run_gate"])
+    (project / "release").touch()
+    seen = finished_apply(editor, endpoint, body)["continuation"]
+    assert seen["reason"] == "publication_controller_busy"
+    assert "repair-publication" in seen["next_step"]
+    assert not controls(editor.read(instance, run), "submit_revision")
+
+
+@pytest.mark.parametrize("cancel", [False, True], ids=["pause", "cancel"])
+def test_observing_service_shutdown_leaves_the_run_alone(
+    continued, router_factory, monkeypatch, cancel
+):
+    h, _, project, instance, run, endpoint, body = continued
+    finished_apply(h, endpoint, body)
+    before = running(h, instance, run, "archive")
+    observer = router_factory("observer", homes={"default": h.home})
+    drafts, release = observer.service.workflow_drafts, threading.Event()
+    observe = drafts._reobserve_apply
+    monkeypatch.setattr(
+        drafts, "_reobserve_apply", lambda *a: (release.wait(10), observe(*a))[1]
+    )
+    assert observer.http.post(endpoint, json=body).status_code == 202
+    [call] = observer.service.router_workers.snapshot()
+    assert call["joined"] is False
+    if cancel:
+        observer.service.router_workers.request_shutdown(cancel=True)
+    stopping = threading.Thread(target=observer.service.stop)
+    stopping.start()
+    time.sleep(0.5)
+    assert h.read(instance, run)["controls"] == before["controls"]
+    release.set()
+    stopping.join(10)
+    assert not stopping.is_alive()
+    assert h.read(instance, run)["controls"] == before["controls"]
+    (project / "first.finish").touch()
+    assert h.settled(instance, run, "succeeded")["controls"] == before["controls"]
+
+
+def test_status_read_during_acceptance_is_never_a_false_refusal(
+    router_factory, workflow_files, monkeypatch
+):
+    h = router_factory("applying")
+    workflow, project = h.flow(pause=True)
+    instance = h.create(workflow, project)
+    run = h.start_run(instance, mode="live")["run_id"]
+    before = h.settled(instance, run, "paused")
+    drafts = h.service.workflow_drafts
+    proceed, staged, resume = (
+        drafts._continue_apply,
+        threading.Event(),
+        threading.Event(),
+    )
+
+    def paused_before_accept(*args):
+        staged.set()
+        assert resume.wait(10)
+        return proceed(*args)
+
+    monkeypatch.setattr(drafts, "_continue_apply", paused_before_accept)
+    identity = draft(h, expanded(workflow_files(pause=True)))
+    body = opt_in_body(instance, run, before["state_version"])
+    endpoint = f"/api/v1/router/drafts/{identity}/apply"
+    reader = router_factory("reading", homes={"default": h.home})
+    try:
+        assert h.http.post(endpoint, json=body).status_code == 202
+        assert staged.wait(5)
+        # Staged and undecided: another service cannot know whether it accepts.
+        between = publication(reader, instance, body)
+        assert between["in_progress"] is None
+        assert between["completed"]["status"] == "paused_pending"
+        seen = between["continuation"]
+        assert (seen["status"], seen["reason"]) == (
+            "uncertain",
+            "accept_dispatch_unconfirmed",
+        )
+        # The Apply now accepts between this read's intent and its markers.
+        observer = reader.service.workflow_drafts
+        records, torn = observer._publication_records, []
+
+        def advance(*args):
+            found = records(*args)
+            if not torn:
+                torn.append(True)
+                resume.set()
+                h.until(lambda: accepts(h.read(instance, run)))
+            return found
+
+        monkeypatch.setattr(observer, "_publication_records", advance)
+        after = publication(reader, instance, body)["continuation"]
+    finally:
+        resume.set()
+    assert torn and after["status"] in {"accepted", "progress_observed"}, after
+    assert after["accept_receipt"] == accepts(h.read(instance, run))[0]
+
+
+def test_refused_preflight_has_no_markers_to_report(router_harness, workflow_files):
+    h = router_harness
+    workflow, project = h.flow(pause=True)
+    instance = h.create(workflow, project)
+    run = h.start_run(instance)["run_id"]  # locked
+    before = h.settled(instance, run, "paused")
+    body = opt_in_body(instance, run, before["state_version"])
+    identity = draft(h, expanded(workflow_files(pause=True)))
+    endpoint = f"/api/v1/router/drafts/{identity}/apply"
+    applied = finished_apply(h, endpoint, body)["continuation"]
+    status = publication(h, instance, body)
+    assert status["in_progress"] is None and status["completed"] is None
+    seen = status["continuation"]
+    assert (seen["status"], seen["reason"]) == ("blocked", "edit_mode_ineligible")
+    assert seen["reason"] == applied["reason"]
+    assert h.read(instance, run) == before

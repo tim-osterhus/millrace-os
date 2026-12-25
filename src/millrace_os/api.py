@@ -1095,8 +1095,13 @@ def configure_router_api(app, service, local):
             "expected_state_version": body.get("base_state_version"),
             "payload": body,
         }
+        # Apply claims its run once it is known to be new work, not a re-observation.
         call = service.router_workers.submit(
-            home, request, operation=callback, bypass_guard=True
+            home,
+            request,
+            operation=callback,
+            bypass_guard=True,
+            owns_run=operation != "draft_apply",
         )
         observation = await wait_owned(call)
         if call.done.is_set():

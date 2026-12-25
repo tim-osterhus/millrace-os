@@ -4097,6 +4097,21 @@
         ],
         "title": "Completed"
       },
+      "continuation": {
+        "anyOf": [
+          {
+            "additionalProperties": {
+              "$ref": "#/$defs/JsonValue"
+            },
+            "type": "object"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "title": "Continuation"
+      },
       "contract": {
         "const": "millrace-os-router-publication/v1",
         "default": "millrace-os-router-publication/v1",

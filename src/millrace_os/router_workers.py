@@ -56,6 +56,8 @@ class OwnedCall:
     finished_at: float | None = None
     instance_id: str | None = None
     run_id: str | None = None
+    # Shutdown stops the runs of calls that own work, never of pure observers.
+    owns_run: bool = True
 
 
 class RouterWorkers:
@@ -100,7 +102,9 @@ class RouterWorkers:
         for key in completed[:-128]:
             del self._calls[key]
 
-    def submit(self, home, request, *, operation=None, bypass_guard=False):
+    def submit(
+        self, home, request, *, operation=None, bypass_guard=False, owns_run=True
+    ):
         request = copy.deepcopy(request)
         digest = request_digest(request)
         request_id = request.get("request_id")
@@ -160,6 +164,7 @@ class RouterWorkers:
                 release_admission=release,
                 instance_id=instance_id,
                 run_id=request.get("run_id"),
+                owns_run=owns_run,
             )
             self._calls[key] = call
             call.thread = threading.Thread(
@@ -177,6 +182,17 @@ class RouterWorkers:
             call.thread.start()
             call.watcher.start()
             return call
+
+    def own_run(self):
+        """Claim the current call's run before its first effect.
+
+        A call admitted with `owns_run=False` may turn out to re-observe work that
+        another service owns. Until it claims the run, shutdown only joins it.
+        """
+        with self._lock:
+            for call in self._calls.values():
+                if call.thread is threading.current_thread():
+                    call.owns_run = True
 
     def _release(self, call):
         with self._lock:
@@ -529,7 +545,12 @@ class RouterWorkers:
             unsettled = False
             checked_targets = set()
             for call in tracked:
-                if call.slot == "stop" or not call.instance_id or not call.run_id:
+                if (
+                    call.slot == "stop"
+                    or not call.owns_run
+                    or not call.instance_id
+                    or not call.run_id
+                ):
                     continue
                 op = "cancel_run" if self._cancel.is_set() else "pause_run"
                 target = (call.home, call.instance_id, call.run_id, op)
@@ -602,7 +623,7 @@ class RouterWorkers:
                         "cancel_run" if self._cancel.is_set() else "pause_run",
                     )
                     for c in self._closing_calls.values()
-                    if c.instance_id and c.run_id
+                    if c.owns_run and c.instance_id and c.run_id
                 }
                 if (
                     not unsettled

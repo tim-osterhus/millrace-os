@@ -7,6 +7,7 @@ import hashlib
 import importlib
 import json
 import re
+from contextlib import contextmanager
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
@@ -17,6 +18,12 @@ WORKFLOW_VIEWS_CONTRACT = "millrace-workflow-views/v1"
 HOMES_PAGE = 50
 # Every inspection replays history, so waits start quickly and then back off.
 FIRST_POLL, MAX_POLL = 0.02, 0.25  # seconds
+# Another controller, or work it has not finished, still precedes a new control.
+CONTROLLER_BUSY = {
+    "core_controller_busy",
+    "core_queued_controls",
+    "core_stale_state_version",
+}
 # Statuses of the Plus output helper's typed refusals; any other code is 409.
 OUTPUT_STATUS = {
     "invalid_output_record": 422,
@@ -68,12 +75,10 @@ class RouterClient:
         except ImportError as exc:
             raise RouterUnavailable("router_unavailable") from exc
 
-    def _invoke(self, home, operation, *args, **kwargs):
-        module = self._control()
+    @contextmanager
+    def _typed_refusals(self):
         try:
-            return getattr(module, operation)(
-                *args, state_home=self.state_home(home), **kwargs
-            )
+            yield
         except Exception as exc:
             # This is the public, documented execution exception boundary; no
             # exception text or filesystem path is copied into HTTP output.
@@ -87,8 +92,15 @@ class RouterClient:
                 raise RouterUnavailable("catalog_" + exc.code, 409) from exc
             raise
 
-    def supports_guarded_accept(self):
-        """Require the public router and a release with the v2 ordering field."""
+    def _invoke(self, home, operation, *args, **kwargs):
+        module = self._control()
+        with self._typed_refusals():
+            return getattr(module, operation)(
+                *args, state_home=self.state_home(home), **kwargs
+            )
+
+    def _supports(self, operation, patch):
+        """Require the public operation and Core 0.23.`patch` or a later 0.23."""
         try:
             control = self._control()
             release = re.fullmatch(r"0\.23\.(0|[1-9][0-9]*)", version("millrace-ai"))
@@ -96,9 +108,13 @@ class RouterClient:
             return False
         return (
             release is not None
-            and int(release[1]) >= 3
-            and callable(getattr(control, "execute_request", None))
+            and int(release[1]) >= patch
+            and callable(getattr(control, operation, None))
         )
+
+    def supports_guarded_accept(self):
+        """Require the public router and a release with the v2 ordering field."""
+        return self._supports("execute_request", 3)
 
     def list_instances(self, home):
         return self._invoke(home, "list_instances")
@@ -122,6 +138,33 @@ class RouterClient:
         return self._invoke(
             home, "execute_request", copy.deepcopy(request), on_started=on_started
         )
+
+    def controller_is_clear(self, home, instance_id, run_id, state_version):
+        """Whether no process holds this instance's controller at this version.
+
+        Core's exclusive snapshot takes the append and controller locks for one
+        exact read. Another OS service's draining controller therefore shows here
+        although only its own service can join that call.
+        """
+        if not self._supports("exclusive_run_snapshot", 2):
+            # Earlier releases cannot report it. Core still refuses a control
+            # sent to a closing controller, and Apply handles that refusal.
+            return True
+        try:
+            with (
+                self._typed_refusals(),
+                self._control().exclusive_run_snapshot(
+                    instance_id,
+                    run_id,
+                    state_home=self.state_home(home),
+                    expected_state_version=state_version,
+                ),
+            ):
+                return True
+        except RouterUnavailable as exc:
+            if exc.code in CONTROLLER_BUSY:
+                return False
+            raise
 
     def receipt(
         self, home, request_id, *, instance_id=None, run_id=None, bounded=False

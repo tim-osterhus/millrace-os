@@ -757,6 +757,8 @@ class RouterPublication(Contract):
     request_id: CoreId
     in_progress: dict[str, JsonValue] | None
     completed: dict[str, JsonValue] | None
+    # Only an Apply that opted in to continuation has this observation.
+    continuation: dict[str, JsonValue] | None = None
     observed_at: Timestamp
 
 

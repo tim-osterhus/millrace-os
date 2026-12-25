@@ -263,8 +263,8 @@ that appears only in their 202 observation.
 ### Publication status
 
 `{contract, home, instance_id, request_id, in_progress, completed,
-observed_at}` reports the exact Apply's publication markers, read without the
-publication lock.
+continuation, observed_at}` reports the exact Apply's publication markers, read
+without the publication lock.
 
 - **Strict checks:** each present marker is strictly checked with the
   validator that repair uses. A malformed marker refuses
@@ -276,6 +276,13 @@ publication lock.
 - **Not found:** with no matching marker the read refuses
   `publication_not_found` (404). A later Apply replaces `completed.json`, so an
   older request becomes unknown in this way.
+- **Opted-in Apply:** an Apply with `continue_after_apply` also saves its own
+  evidence, so it stays known. `continuation` holds its fresh observation, as in
+  the Apply result, and is null for every other Apply. A marker that does not
+  exist stays null, for example both after a refusal before staging. Once a later
+  Apply replaces `completed.json`, `completed` comes from the saved evidence.
+- **One moment:** if the Apply advances during the read, OS reads again, so the
+  markers and `continuation` agree with the saved evidence.
 
 ### Draft manifest and file reads
 

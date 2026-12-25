@@ -418,13 +418,15 @@ def test_opt_in_interrupted_apply_observes_without_replay(
         params={"home": "default", "request_id": body["request_id"]},
     )
     assert publication.status_code == 200, publication.text
-    retained = publication.json()["completed"]
-    assert retained["request_id"] == body["request_id"]
-    assert (
-        retained["continuation"]["submit_receipt"]["request_id"] == body["request_id"]
-    )
+    retained = publication.json()
+    assert retained["in_progress"] is None
+    # The later Apply replaced the marker; this one's own evidence retains it.
+    assert retained["completed"]["request_id"] == body["request_id"]
+    assert "continuation" not in retained["completed"]
+    seen = retained["continuation"]
+    assert seen["submit_receipt"]["request_id"] == body["request_id"]
     if window == "accepted":
-        assert retained["continuation"]["accept_receipt"] == accepted[0]
+        assert seen["accept_receipt"] == accepted[0]
     final = h.read(instance, run)
     assert len(watched) == written and final["count"] == 1
     assert not (project / "archive.txt").exists()
