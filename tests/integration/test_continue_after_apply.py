@@ -668,7 +668,7 @@ def hosted(router_harness, workflow_files, monkeypatch, request):
             if "accept_held" not in begin_with:
                 serve.set()
 
-    begin_with = {"serve": serve}
+    begin_with = {"serve": serve, "entered": entered}
 
     def start():
         version = h.read(instance)["state_version"]
@@ -999,6 +999,177 @@ def test_shutdown_stops_its_own_resume_that_applies_after_the_pause(
         "resume_run",
         "pause_run",
     ]
+
+
+def paused_before_review(h, project, instance):
+    """A run paused after its first node; a resume then runs its second one."""
+    slow_review(h)
+    run = h.start_run(instance, mode="live")["run_id"]
+    h.until(lambda: (project / "started").exists())
+    assert h.send(h.request("pause_run", instance, run))["status"] == "applied"
+    (project / "release").touch()
+    state = h.settled(instance, run, "paused")
+    return run, h.request("resume_run", instance, run, version=state["state_version"])
+
+
+def test_shutdown_stops_a_resume_that_returned_while_queued(hosted, router_factory):
+    """Another service's controller applies it only after this shutdown began."""
+    h, project, instance, pause, begin = hosted
+    run, resume = paused_before_review(h, project, instance)
+    client, workers = h.service.router_client, h.service.router_workers
+    other = router_factory("other", homes={"default": h.home})
+    other.service.router_workers.submit("default", pause, bypass_guard=True)
+    assert begin["entered"].wait(5)
+    call = workers.submit("default", resume)
+    assert call.done.wait(5) and call.receipt["status"] == "queued"
+    time.sleep(0.5)  # its watcher would have ended by now
+    workers.request_shutdown()
+    stopping = threading.Thread(target=h.service.stop)
+    stopping.start()
+    try:
+        time.sleep(0.5)
+        assert stopping.is_alive()
+        begin["serve"].set()
+
+        def stopped():
+            rows = client.inspect_run("default", instance, run)["controls"]
+            return [(r["operation"], r["status"]) for r in rows[-2:]] == [
+                ("resume_run", "applied"),
+                ("pause_run", "applied"),
+            ]
+
+        h.until(stopped)
+    finally:
+        begin["serve"].set()
+        (project / "reviewed").touch()
+    stopping.join(20)
+    assert not stopping.is_alive()
+    final = client.inspect_run("default", instance, run)
+    assert not final["inflight_invocations"]
+    assert final["status"] in {"paused", "succeeded"}
+
+
+def test_shutdown_replaces_a_stop_that_a_closing_controller_refused(
+    closing, monkeypatch
+):
+    owner, editor, begin, reached, leave = closing
+    project, instance, run, _, _ = begin(wait=True)
+    owner.until(lambda: (project / "started").exists())
+    owner.send(owner.request("pause_run", instance, run))
+    (project / "release").touch()
+    assert reached.wait(5)
+    client, workers = editor.service.router_client, editor.service.router_workers
+    version = editor.read(instance, run)["state_version"]
+    resume = editor.request("resume_run", instance, run, version=version)
+    entering, execute = threading.Event(), client.execute_request
+
+    def slow_entry(home, request, **kwargs):
+        if request["request_id"] == resume["request_id"]:
+            assert entering.wait(20)
+        return execute(home, request, **kwargs)
+
+    def pauses():
+        rows = controls(client.inspect_run("default", instance, run), "pause_run")
+        return [row["status"] for row in rows]
+
+    monkeypatch.setattr(client, "execute_request", slow_entry)
+    workers.submit("default", resume)
+    workers.request_shutdown()
+    stopping = threading.Thread(target=editor.service.stop)
+    stopping.start()
+    try:
+        editor.until(lambda: "refused" in pauses())
+        leave.set()
+        editor.until(lambda: pauses()[-1] == "applied")
+        assert pauses().count("applied") == 2 and pauses().count("refused") < 8
+    finally:
+        leave.set()
+        entering.set()
+    stopping.join(20)
+    assert not stopping.is_alive()
+    final = client.inspect_run("default", instance, run)
+    assert final["quiescent"] and final["status"] in {"paused", "succeeded"}
+
+
+@pytest.mark.parametrize("later", ["new_run", "resumed_run"])
+def test_returning_holder_does_not_claim_another_services_run(
+    router_harness, monkeypatch, later
+):
+    """Core releases the controller shortly before the holding call returns."""
+    from millrace.router.store import Store
+
+    h = router_harness
+    workflow, project = h.flow(wait=True)
+    slow_review(h)
+    instance = h.create(workflow, project)
+    client, workers = h.service.router_client, h.service.router_workers
+    start = h.request(
+        "start_run",
+        instance,
+        version=h.read(instance)["state_version"],
+        payload={"edit_mode": "live"},
+    )
+    armed, released, leave = threading.Event(), threading.Event(), threading.Event()
+    close = Store.close
+
+    def slow_close(store):
+        mine = threading.current_thread().name.endswith(start["request_id"])
+        if mine and armed.is_set():
+            released.set()
+            assert leave.wait(20)
+        return close(store)
+
+    monkeypatch.setattr(Store, "close", slow_close)
+    run = h.send(start)["run_id"]
+    h.until(lambda: (project / "started").exists())
+    armed.set()
+    if later == "resumed_run":
+        assert h.send(h.request("pause_run", instance, run))["status"] == "applied"
+    else:
+        (project / "reviewed").touch()
+    (project / "release").touch()
+    other = stopping = None
+    try:
+        assert released.wait(10)
+        for name in ("release", "started", "reviewed"):
+            (project / name).unlink(missing_ok=True)
+        if later == "resumed_run":
+            version = client.inspect_run("default", instance, run)["state_version"]
+            request = h.request("resume_run", instance, run, version=version)
+        else:
+            version = client.inspect_instance("default", instance)["state_version"]
+            request = {
+                **start,
+                "request_id": uuid4().hex,
+                "expected_state_version": version,
+            }
+        (project / "reviewing").unlink(missing_ok=True)
+        other = subprocess.Popen(
+            [sys.executable, "-c", EXECUTE, str(h.home), json.dumps(request)]
+        )
+        busy = "reviewing" if later == "resumed_run" else "started"
+        h.until(lambda: (project / busy).exists())
+        [current] = [
+            row["id"]
+            for row in client.inspect_instance("default", instance)["runs"]
+            if row["status"] == "running"
+        ]
+        assert (current == run) == (later == "resumed_run")
+        workers.request_shutdown(cancel=True)
+        stopping = threading.Thread(target=h.service.stop)
+        stopping.start()
+        time.sleep(0.5)
+        state = client.inspect_run("default", instance, current)
+        assert not controls(state, "cancel_run")
+        assert state["inflight_invocations"]
+    finally:
+        leave.set()
+        for name in ("release", "reviewed"):
+            (project / name).touch()
+        assert other is None or other.wait(20) == 0
+    stopping.join(20)
+    assert not stopping.is_alive()
+    assert client.inspect_run("default", instance, current)["status"] == "succeeded"
 
 
 def test_apply_keeps_admission_until_a_queued_accept_settles(hosted):

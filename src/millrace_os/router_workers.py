@@ -61,8 +61,8 @@ class OwnedCall:
     run_id: str | None = None
     # Shutdown stops the runs of calls that own work, never of pure observers.
     owns_run: bool = True
-    # Core reported a start to this call, which only the controller holder sees.
-    holds_controller: bool = False
+    # Runs whose start Core reported to this call, so it began executing them.
+    started_runs: set = field(default_factory=set)
 
 
 class RouterWorkers:
@@ -154,6 +154,9 @@ class RouterWorkers:
                 c.group == group
                 and c.slot == slot
                 and not (slot == "stop" and self._settled(c))
+                # Returned while still queued. It holds no controller, and a later
+                # control may be what lets a new controller settle it.
+                and not (c.request["operation"] in CONTINUES and c.done.is_set())
                 for c in active
             ):
                 raise RouterUnavailable("router_busy", 429)
@@ -212,14 +215,11 @@ class RouterWorkers:
             return []
 
         def executes(run):
-            if call.holds_controller and run["status"] in {"ready", "running"}:
+            if run["id"] in call.started_runs and run["status"] != "paused":
                 return True
-            # Core's holder is the parent process of every command it executes. A
-            # paused run can still have one, which only a cancel interrupts.
-            state = self.client.inspect_run(call.home, call.instance_id, run["id"])
-            return any(
-                row.get("status") == "active" and is_own_child(row.get("pid"))
-                for row in state["invocations"]
+            # A paused run can still have a command, which only a cancel interrupts.
+            return self._executes_here(
+                self.client.inspect_run(call.home, call.instance_id, run["id"])
             )
 
         runs = [
@@ -230,6 +230,18 @@ class RouterWorkers:
         if call.done.is_set():
             return []  # it had already released the controller
         return [(call.home, call.instance_id, run_id) for run_id in runs]
+
+    @staticmethod
+    def _executes_here(run):
+        """Whether this process runs a command of this run.
+
+        Core's holder is the parent of every command it executes. This stays exact
+        after a call released the controller but has not returned yet.
+        """
+        return any(
+            row.get("status") == "active" and is_own_child(row.get("pid"))
+            for row in run.get("invocations", [])
+        )
 
     def own_run(self):
         """Claim the current call's run before its first effect.
@@ -276,7 +288,7 @@ class RouterWorkers:
             call.started = True
 
             def started(receipt):
-                call.holds_controller = True
+                call.started_runs.add(receipt.get("run_id"))
                 # A holding call also reports starts that other calls queued. Its
                 # own target must stay, or its receipt could never be found.
                 if call.request["operation"] != "start_run" or call.run_id is not None:
@@ -319,8 +331,10 @@ class RouterWorkers:
         if call.request.get("format") != "millrace-router-request/v2":
             return
         delay = FIRST_POLL
+        # Work that another controller has yet to begin keeps this call unjoined, so
+        # a later shutdown still knows about it.
         while not call.done.is_set() or (
-            call.request["operation"] == "start_run"
+            call.request["operation"] in CONTINUES | {"start_run"}
             and call.receipt is not None
             and call.receipt.get("status") == "queued"
         ):
@@ -623,16 +637,6 @@ class RouterWorkers:
                 if observed is not None:
                     self._accept_receipt(stop, observed)
 
-        def hosted_by(calls):
-            runs, readable = {}, True
-            for call in calls:
-                try:
-                    runs.update(dict.fromkeys(self._hosted_runs(call)))
-                except Exception as exc:
-                    if read_unsettled(exc, (call.home, call.instance_id)):
-                        readable = False
-            return runs, readable
-
         while True:
             with self._lock:
                 self._retire()
@@ -654,8 +658,12 @@ class RouterWorkers:
             checked_targets = set()
             # Runs that only a holding call executes. Once it returns, another
             # service may resume them, so earlier evidence never carries over.
-            hosted, readable = hosted_by(active)
-            unsettled |= not readable
+            hosted = {}
+            for call in active:
+                try:
+                    hosted.update(dict.fromkeys(self._hosted_runs(call)))
+                except Exception as exc:
+                    unsettled |= read_unsettled(exc, (call.home, call.instance_id))
             owned = [
                 (call.home, call.instance_id, call.run_id)
                 for call in tracked
@@ -694,20 +702,30 @@ class RouterWorkers:
                         own_stop = position
                     elif row["operation"] in CONTINUES:
                         continued, own_continuation = position, own
-                if continued > own_stop and not own_continuation:
+                if (
+                    continued > own_stop
+                    and not own_continuation
+                    and not self._executes_here(run)
+                ):
                     # Another service continued the run after this service's last
-                    # stop. Unless a call here still executes it, a signal here must
-                    # not stop that work. The holder can have changed since the first
-                    # look, so only evidence newer than this state counts.
-                    current, readable = hosted_by(active)
-                    if (home, instance_id, run_id) not in current:
-                        unsettled |= not readable
-                        continue
+                    # stop. Unless a command in this very state is a child of this
+                    # process, a signal here must not stop that work.
+                    continue
                 stop = requested.get(target)
                 if stop is not None and (
                     order.get(stop.request["request_id"], continued) < continued
                 ):
                     stop = None  # work that this service admitted continued the run
+                if stop is not None and (stop.receipt or {}).get("retryable") is True:
+                    # A closing controller refused this stop for good, and may still
+                    # continue the run. Send the stop again under a new request ID.
+                    if (
+                        stop.finished_at is None
+                        or time.monotonic() - stop.finished_at < MAX_POLL
+                    ):
+                        unsettled = True
+                        continue
+                    stop = None
                 if stop is None:
                     request = {
                         "format": "millrace-router-request/v2",
