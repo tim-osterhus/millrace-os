@@ -150,6 +150,17 @@ class RouterClient:
             # Earlier releases cannot report it. Core still refuses a control
             # sent to a closing controller, and Apply handles that refusal.
             return True
+        refusal = self._exclusion_refusal(home, instance_id, run_id, state_version)
+        if refusal is None or refusal.code in CONTROLLER_BUSY:
+            return refusal is None
+        raise refusal
+
+    def _exclusion_refusal(self, home, instance_id, run_id, state_version):
+        """Why Core refused exclusive access at this version, or None.
+
+        Core checks the locks first, then the version, then queued controls and
+        other unfinished runs.
+        """
         try:
             with (
                 self._typed_refusals(),
@@ -160,30 +171,31 @@ class RouterClient:
                     expected_state_version=state_version,
                 ),
             ):
-                return True
+                return None
         except RouterUnavailable as exc:
-            if exc.code in CONTROLLER_BUSY:
-                return False
-            raise
+            return exc
 
     def queue_is_abandoned(self, home, instance_id, run_id):
         """Whether controls are queued although no process holds the controller."""
         if not self._supports("exclusive_run_snapshot", 2):
             return False  # earlier releases cannot tell; a later control settles it
         version = self.inspect_run(home, instance_id, run_id)["state_version"]
-        try:
-            with (
-                self._typed_refusals(),
-                self._control().exclusive_run_snapshot(
-                    instance_id,
-                    run_id,
-                    state_home=self.state_home(home),
-                    expected_state_version=version,
-                ),
-            ):
-                return False
-        except RouterUnavailable as exc:
-            return exc.code == "core_queued_controls"
+        refusal = self._exclusion_refusal(home, instance_id, run_id, version)
+        return refusal is not None and refusal.code == "core_queued_controls"
+
+    def controller_is_gone(self, home, instance_id, run_id, state_version):
+        """Whether no process holds the controller while the run has this version.
+
+        A run that still has a command in flight at that version then has nobody
+        left to record how the command ends.
+        """
+        if not self._supports("exclusive_run_snapshot", 2):
+            return False
+        refusal = self._exclusion_refusal(home, instance_id, run_id, state_version)
+        return refusal is None or refusal.code in {
+            "core_queued_controls",
+            "core_run_nonterminal",
+        }
 
     def receipt(
         self, home, request_id, *, instance_id=None, run_id=None, bounded=False

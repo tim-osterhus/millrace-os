@@ -535,6 +535,11 @@ class WorkflowDrafts:
             # Unknown/effective live writers require explicit reconciliation.
             if not run.get("inflight_invocations"):
                 raise RouterUnavailable("publication_writer_unresolved", 409)
+            if delay >= MAX_POLL and self.client.controller_is_gone(
+                home, instance_id, run_id, run["state_version"]
+            ):
+                # The controller died, so Core never records how its command ends.
+                raise RouterUnavailable("publication_writer_unresolved", 409)
             time.sleep(delay)
             delay = min(delay * 2, MAX_POLL)
         self.workers.wait_group(

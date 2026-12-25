@@ -254,20 +254,6 @@ class RouterWorkers:
             for row in run.get("invocations", [])
         )
 
-    @staticmethod
-    def _handed_over(call):
-        """Whether this continuation returned `queued` to another controller.
-
-        Core can apply it just before that return, so an active call gets a moment
-        to finish. One that stays active entered Core as the holder.
-        """
-        return (
-            call.request["operation"] in CONTINUES
-            and call.done.wait(MAX_POLL)
-            and isinstance(call.result, dict)
-            and call.result.get("status") == "queued"
-        )
-
     def own_run(self):
         """Claim the current call's run before its first effect.
 
@@ -744,7 +730,7 @@ class RouterWorkers:
                 # Core lists controls in the order in which it applies them.
                 order = {}  # request ID: position, for applied and refused controls
                 own_stop = continued = -1
-                own_continuation = True
+                own_continuation, undecided = True, False
                 states = {}
                 here = (
                     home,
@@ -754,14 +740,25 @@ class RouterWorkers:
                 for position, row in enumerate(run.get("controls", [])):
                     request_id = row["request_id"]
                     call = local.get((home, request_id))
-                    own = call is not None and (
-                        row.get("request_digest") == call.digest
-                        and (
-                            here
-                            or row["status"] != "applied"
-                            or not self._handed_over(call)
-                        )
+                    own = (
+                        call is not None and row.get("request_digest") == call.digest
                     )
+                    if (
+                        own
+                        and not here
+                        and row["status"] == "applied"
+                        and row["operation"] in CONTINUES
+                    ):
+                        # Which controller applied it? A call that holds it soon
+                        # runs a command here or returns. One that queued behind
+                        # another service's controller returns `queued`.
+                        if not call.done.is_set():
+                            undecided = True
+                        elif (
+                            isinstance(call.result, dict)
+                            and call.result.get("status") == "queued"
+                        ):
+                            own = False
                     if own:
                         states[request_id] = row["status"]
                     if row["status"] == "queued":
@@ -773,6 +770,9 @@ class RouterWorkers:
                         own_stop = position
                     elif row["operation"] in CONTINUES:
                         continued, own_continuation = position, own
+                if undecided:
+                    unsettled = True
+                    continue
                 if (
                     continued > own_stop
                     and not own_continuation

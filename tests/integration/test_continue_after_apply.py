@@ -1225,19 +1225,24 @@ def holder(router_harness):
             process.wait(20)
 
 
+@pytest.mark.parametrize("slow", [False, True], ids=["returned", "returning"])
 def test_apply_hands_the_run_over_with_its_queued_accept(
-    holder, workflow_files, monkeypatch
+    holder, workflow_files, monkeypatch, slow
 ):
     h, project, instance, hold = holder
     client, workers = h.service.router_client, h.service.router_workers
     run = h.start_run(instance, mode="live")["run_id"]
     h.until(lambda: (project / "started").exists())
-    execute = client.execute_request
+    execute, returning = client.execute_request, threading.Event()
 
     def queued(home, request, **kwargs):
-        if request["operation"] == "accept_revision":
+        accept = request["operation"] == "accept_revision"
+        if accept:
             hold()
-        return execute(home, request, **kwargs)
+        result = execute(home, request, **kwargs)
+        if accept and slow:
+            assert returning.wait(20)
+        return result
 
     monkeypatch.setattr(client, "execute_request", queued)
     body = opt_in_body(instance, run, h.read(instance, run)["state_version"])
@@ -1247,7 +1252,8 @@ def test_apply_hands_the_run_over_with_its_queued_accept(
     h.until(lambda: h.read(instance, run)["run_gate"])
     (project / "release").touch()
     h.until(lambda: accepts(h.read(instance, run)))
-    h.until(lambda: active_calls(h) == [body["request_id"]])
+    if not slow:
+        h.until(lambda: active_calls(h) == [body["request_id"]])
     workers.request_shutdown(cancel=True)
     stopping = threading.Thread(target=h.service.stop)
     stopping.start()
@@ -1255,6 +1261,9 @@ def test_apply_hands_the_run_over_with_its_queued_accept(
     assert stopping.is_alive()  # the Apply still observes its accept
     (project / "serve").touch()
     h.until(lambda: (project / "first.runs").exists())
+    if slow:
+        time.sleep(1)  # the other service already executes the run
+        returning.set()
     stopping.join(10)
     assert not stopping.is_alive()
     state = client.inspect_run("default", instance, run)
@@ -1295,9 +1304,10 @@ def test_resume_handed_over_during_shutdown_is_not_stopped(holder, monkeypatch):
     workers.request_shutdown(cancel=True)
     stopping = threading.Thread(target=h.service.stop)
     stopping.start()
-    returning.set()
     (project / "serve").touch()
     h.until(lambda: (project / "reviewing").exists())
+    time.sleep(1)  # the other service already executes the run
+    returning.set()
     time.sleep(0.5)
     state = client.inspect_run("default", instance, run)
     assert not controls(state, "cancel_run") and state["inflight_invocations"]
@@ -1346,6 +1356,31 @@ def test_apply_pause_behind_a_lost_controller_ends(
     stopping.start()
     stopping.join(10)
     assert not stopping.is_alive()
+
+
+def test_apply_ends_when_the_controller_dies_during_a_command(foreign, workflow_files):
+    """Its pause is applied, but nobody is left to record how the command ends."""
+    h, project, instance, run, other = foreign
+    client = h.service.router_client
+    version = client.inspect_run("default", instance, run)["state_version"]
+    body = opt_in_body(instance, run, version)
+    identity = draft(h, expanded(workflow_files(wait=True)))
+    endpoint = f"/api/v1/router/drafts/{identity}/apply"
+    assert h.http.post(endpoint, json=body).status_code == 202
+
+    def paused():
+        [pause] = controls(h.read(instance, run), "pause_run") or [{}]
+        return pause.get("status") == "applied"
+
+    h.until(paused)
+    time.sleep(1)
+    assert active_calls(h) == [body["request_id"]]  # it waits for the command
+    other.kill()
+    other.wait(20)
+    seen = finished_apply(h, endpoint, body)["continuation"]
+    assert seen["reason"] == "publication_writer_unresolved"
+    assert publication(h, instance, body)["in_progress"]["pause_request"]
+    assert not controls(h.read(instance, run), "submit_revision")
 
 
 def test_slow_controller_is_not_mistaken_for_a_dead_one(foreign):
