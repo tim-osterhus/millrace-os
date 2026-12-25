@@ -7,9 +7,9 @@ MCP v2 supports draft Apply with optional guarded continuation. See
 [Publish and choose how to continue](#publish-and-choose-how-to-continue)
 for the default staging flow and the opt-in.
 
-Millrace OS 0.23.2 maps `/api/v1/router` to public Plus and Core controls. Core owns graph semantics, durable instances, runs, receipts, planes, and effective writer facts. The [stock dashboard](dashboard.md) and headless client use the same authenticated API.
+Millrace OS 0.23.3 maps `/api/v1/router` to public Plus and Core controls. Core owns graph semantics, durable instances, runs, receipts, planes, and effective writer facts. The [stock dashboard](dashboard.md) and headless client use the same authenticated API.
 
-Install `millrace-os[router]==0.23.2` on Python 3.12 or newer. The extra selects `millrace-plus[router]>=0.23.2,<0.24.0` and installs Core transitively. The release pairs Core, Plus, and OS 0.23.2. Router operations require the `millrace-router-execution/v2` contract. The base package provides service health, trust, and recovery independently.
+Install `millrace-os[router]==0.23.3` on Python 3.12 or newer. The extra selects `millrace-plus[router]>=0.23.2,<0.24.0` and installs Core transitively. The release pairs Core 0.23.3, Plus 0.23.5, and OS 0.23.3. Router operations require the `millrace-router-execution/v2` contract. The base package provides service health, trust, and recovery independently.
 
 On Linux, start the foreground service with an explicit Core state home:
 

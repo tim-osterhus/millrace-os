@@ -4,7 +4,7 @@ build-backend = "uv_build"
 
 [project]
 name = "millrace-os"
-version = "0.23.2"
+version = "0.23.3"
 description = "A local service, CLI, and dashboard for operating Millrace workflow instances."
 readme = "README.md"
 requires-python = ">=3.12"

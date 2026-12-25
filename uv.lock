@@ -415,16 +415,16 @@ wheels = [
 
 [[package]]
 name = "millrace-ai"
-version = "0.23.2"
+version = "0.23.3"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/75/91/28dc690c21a7da4c29e9207f51d2d0a18fac964e185609a141359f05c02e/millrace_ai-0.23.2.tar.gz", hash = "sha256:b1b8123f05ea092aca38d884dc27b853acd41ca6a1ac970842b85645c140315a", size = 973914, upload-time = "2026-11-24T05:29:34.921Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/d2/d1/4d45b463c40c2dd4176a164d91e8390659959fc012dfdad195d57e77022b/millrace_ai-0.23.3.tar.gz", hash = "sha256:52e62c505b6ed4880ac7535ca725aa538d63d7a11654ed35dce365308c7fe01b", size = 979306, upload-time = "2026-12-25T09:53:16.368Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/3c/0e/7d2e3b234d64dfde5e83496a80827a381b67a0d683ca179396d3898601a9/millrace_ai-0.23.2-py3-none-any.whl", hash = "sha256:bc6ccd5a3de66c32d4e9122fa467cae6f01f0fabbb541d8a83893ab40542b41a", size = 92843, upload-time = "2026-11-24T05:29:33.284Z" },
+    { url = "https://files.pythonhosted.org/packages/24/5e/ee69ac9f31231ce0916b0715eff5ee14ec11a64ee9e3ea745722b0088cb3/millrace_ai-0.23.3-py3-none-any.whl", hash = "sha256:0a4eee555953319c09c7bcff044a7640eff3512f49947305544a0a65c9685a8a", size = 95462, upload-time = "2026-12-25T09:53:15.242Z" },
 ]
 
 [[package]]
 name = "millrace-os"
-version = "0.23.2"
+version = "0.23.3"
 source = { editable = "." }
 dependencies = [
     { name = "fastapi" },
@@ -466,11 +466,11 @@ provides-extras = ["mcp", "router", "dev", "browser"]
 
 [[package]]
 name = "millrace-plus"
-version = "0.23.2"
+version = "0.23.5"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/bf/5e/e4d4ddf47637d43c82d8468ec9533449de1aa3ca3ba68e35b9ba965625ce/millrace_plus-0.23.2.tar.gz", hash = "sha256:31d89767d641a9a9fdb3ae35eb795ca578981e57ecd043337c9cba353ff67659", size = 1476502, upload-time = "2026-11-24T16:57:39.138Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/8c/d3/35ba5535c2fe8fa2c5fc4011d0b4a9868483593c32c4ecdac42cd51234de/millrace_plus-0.23.5.tar.gz", hash = "sha256:d6ac7853d661ae41ff42a27e89cbb7143355df49e2d2ad1229b72b1e0e4d720b", size = 1631302, upload-time = "2026-12-25T10:42:26.58Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/ed/52/7aef82b97f6236a3e120ef28cf0c35542562d460efcd34b2cca2087fb10f/millrace_plus-0.23.2-py3-none-any.whl", hash = "sha256:c203a46db469618688954d90594fbc5dd5ffba66fc3f2b170f8f1431025ff8bf", size = 796926, upload-time = "2026-11-24T16:57:37.825Z" },
+    { url = "https://files.pythonhosted.org/packages/f6/f5/b8ebe831fd5574412505326fdcfcad8a70a1c68c12525e6013f067c809fd/millrace_plus-0.23.5-py3-none-any.whl", hash = "sha256:d2fdb03b5c9a4ffdfd626d4e1381d066b727fe8f0302e9a400fb4a6cae246b28", size = 877183, upload-time = "2026-12-25T10:42:25.238Z" },
 ]
 
 [package.optional-dependencies]
