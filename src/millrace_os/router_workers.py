@@ -208,23 +208,23 @@ class RouterWorkers:
             or not call.instance_id
         ):
             return []
+
+        def executes(run):
+            if call.holds_controller and run["status"] in {"ready", "running"}:
+                return True
+            # Core's holder is the parent process of every command it executes. A
+            # paused run can still have one, which only a cancel interrupts.
+            state = self.client.inspect_run(call.home, call.instance_id, run["id"])
+            return any(
+                row.get("status") == "active" and is_own_child(row.get("pid"))
+                for row in state["invocations"]
+            )
+
         runs = [
             run["id"]
             for run in self.client.inspect_instance(call.home, call.instance_id)["runs"]
-            if run["status"] in {"ready", "running"}
+            if run["status"] in {"ready", "running", "paused"} and executes(run)
         ]
-        if not call.holds_controller:
-            # Core's holder is the parent process of every command it executes.
-            runs = [
-                run_id
-                for run_id in runs
-                if any(
-                    row.get("status") == "active" and is_own_child(row.get("pid"))
-                    for row in self.client.inspect_run(
-                        call.home, call.instance_id, run_id
-                    )["invocations"]
-                )
-            ]
         if call.done.is_set():
             return []  # it had already released the controller
         return [(call.home, call.instance_id, run_id) for run_id in runs]
@@ -588,7 +588,7 @@ class RouterWorkers:
     def drain(self):
         """Resolve queued starts, stop their runs, and seal final ingress atomically."""
         requested = {}
-        hosted = {}  # insertion-ordered runs that only a holding call executes
+        stopped = {}  # state version of each run once this service had stopped it
         read_failures = set()
 
         def read_unsettled(exc, target):
@@ -608,6 +608,20 @@ class RouterWorkers:
                 )
             return True
 
+        def refresh(stop):
+            # A short known-target stop returned and freed its physical ingress
+            # slot. Keep its exact identity while observing the actual receipt;
+            # a later cancel can still enter that slot.
+            if (stop.receipt or {}).get("status") == "queued":
+                observed = self.client.receipt(
+                    stop.home,
+                    stop.request["request_id"],
+                    instance_id=stop.instance_id,
+                    run_id=stop.run_id,
+                )
+                if observed is not None:
+                    self._accept_receipt(stop, observed)
+
         while True:
             with self._lock:
                 self._retire()
@@ -615,6 +629,9 @@ class RouterWorkers:
                 tracked = list(self._closing_calls.values())
             unsettled = False
             checked_targets = set()
+            # Runs that only a holding call executes. Once it returns, another
+            # service may resume them, so earlier evidence never carries over.
+            hosted = {}
             for call in active:
                 try:
                     hosted.update(dict.fromkeys(self._hosted_runs(call)))
@@ -641,6 +658,14 @@ class RouterWorkers:
                     "quiescent"
                 ):
                     continue
+                changed = stopped.get((home, instance_id, run_id), run["state_version"])
+                if (
+                    changed != run["state_version"]
+                    and (home, instance_id, run_id) not in hosted
+                ):
+                    # Intake is closed here, so another service has taken over the
+                    # stopped run. A later signal must not cancel its work.
+                    continue
                 stop = requested.get(target)
                 if stop is None:
                     request = {
@@ -661,22 +686,11 @@ class RouterWorkers:
                             raise
                     unsettled = True
                     continue
-                if stop.receipt is not None and stop.receipt.get("status") == "queued":
-                    # A short known-target stop returned and freed its physical
-                    # ingress slot. Keep its exact identity while observing the
-                    # actual receipt; a later cancel can still enter that slot.
-                    try:
-                        observed = self.client.receipt(
-                            home,
-                            stop.request["request_id"],
-                            instance_id=instance_id,
-                            run_id=run_id,
-                        )
-                    except Exception as exc:
-                        unsettled |= read_unsettled(exc, target)
-                        continue
-                    if observed is not None:
-                        self._accept_receipt(stop, observed)
+                try:
+                    refresh(stop)
+                except Exception as exc:
+                    unsettled |= read_unsettled(exc, target)
+                    continue
                 if stop.receipt is None or stop.receipt.get("status") == "queued":
                     unsettled = True
                 elif run.get("inflight_invocations"):
@@ -688,6 +702,20 @@ class RouterWorkers:
                         i.get("writer_state") == "running"
                         for i in run.get("invocations", [])
                     )
+                elif run["status"] == "paused":
+                    stopped.setdefault(
+                        (home, instance_id, run_id), run["state_version"]
+                    )
+            for target, stop in requested.items():
+                # This service may no longer execute the run, but a stop that it
+                # sent still settles before shutdown ends.
+                if target not in checked_targets:
+                    try:
+                        refresh(stop)
+                    except Exception as exc:
+                        unsettled |= read_unsettled(exc, target)
+                        continue
+                    unsettled |= (stop.receipt or {}).get("status") == "queued"
             with self._lock:
                 self._retire()
                 current_targets = {

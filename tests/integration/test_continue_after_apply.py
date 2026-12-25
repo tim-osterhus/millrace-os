@@ -721,6 +721,11 @@ def holding(h, pause):
     return row["joined"] is False and receipt.get("status") in {"applied", "refused"}
 
 
+def active_calls(h):
+    rows = h.service.router_workers.snapshot()
+    return [r["observation"]["request_id"] for r in rows if not r["joined"]]
+
+
 @pytest.mark.parametrize("hosted", ["finished", "unknown"], indirect=True)
 @pytest.mark.parametrize("control", ["start", "accept"])
 def test_cancel_reaches_a_run_hosted_by_an_earlier_pause(hosted, control):
@@ -764,7 +769,7 @@ def test_shutdown_stops_a_run_hosted_by_an_earlier_pause(hosted, control, cancel
     assert state["quiescent"] and not state["inflight_invocations"]
 
 
-START = """
+EXECUTE = """
 import json, pathlib, sys
 from millrace_plus.router.control import execute_request
 
@@ -784,12 +789,12 @@ def test_replayed_stop_never_claims_another_services_run(
     (project / "release").touch()
     old = h.start_run(instance)["run_id"]
     h.settled(instance, old, "succeeded")
-    for name in ("release", "started"):
-        (project / name).unlink()
     stop = h.request(operation, instance, old)
     assert h.send(stop)["status"] == "applied"
     h.stop()
     h.start()  # a new service lifetime has no record of that call
+    for name in ("release", "started"):
+        (project / name).unlink()  # stopping the harness also releases its projects
     begin = h.request(
         "start_run",
         instance,
@@ -797,7 +802,7 @@ def test_replayed_stop_never_claims_another_services_run(
         payload={"edit_mode": "locked"},
     )
     other = subprocess.Popen(
-        [sys.executable, "-c", START, str(h.home), json.dumps(begin)]
+        [sys.executable, "-c", EXECUTE, str(h.home), json.dumps(begin)]
     )
     client, workers = h.service.router_client, h.service.router_workers
     entering, execute = threading.Event(), client.execute_request
@@ -820,10 +825,9 @@ def test_replayed_stop_never_claims_another_services_run(
         workers.request_shutdown(cancel=True)
         stopping.start()
         time.sleep(0.5)
-        assert (
-            client.inspect_run("default", instance, run)["controls"]
-            == (before["controls"])
-        )
+        during = client.inspect_run("default", instance, run)
+        assert during["controls"] == before["controls"]
+        assert during["inflight_invocations"] == before["inflight_invocations"] != []
         entering.set()
         stopping.join(10)
         assert not stopping.is_alive()
@@ -834,6 +838,94 @@ def test_replayed_stop_never_claims_another_services_run(
     final = client.inspect_run("default", instance, run)
     assert final["status"] == "succeeded"
     assert final["controls"] == before["controls"]
+
+
+@pytest.mark.parametrize("hosted", ["finished", "unknown"], indirect=True)
+def test_cancel_escalates_after_an_external_pause_of_a_hosted_run(hosted):
+    """The pause applies at once, while the hosted command keeps running."""
+    h, project, instance, pause, begin = hosted
+    run, finish = begin["start"]()
+    h.until(lambda: holding(h, pause))
+    assert h.send(h.request("pause_run", instance, run))["status"] == "applied"
+    client, workers = h.service.router_client, h.service.router_workers
+
+    def read():
+        return client.inspect_run("default", instance, run)
+
+    assert read()["status"] == "paused" and read()["inflight_invocations"]
+    # Only the holding call remains, so no other call names this run.
+    h.until(lambda: active_calls(h) == [pause["request_id"]])
+    workers.request_shutdown()
+    stopping = threading.Thread(target=h.service.stop)
+    stopping.start()
+    workers.request_shutdown(cancel=True)
+    try:
+        h.until(lambda: controls(read(), "cancel_run"))
+    finally:
+        (project / finish).touch()
+    stopping.join(20)
+    assert not stopping.is_alive()
+    assert read()["status"] == "cancelled"
+
+
+@pytest.mark.parametrize("own", [True, False], ids=["started", "hosted"])
+def test_escalation_leaves_a_run_that_another_service_resumed(hosted, own):
+    """This service's holder has returned, but it still drains unrelated work."""
+    h, project, instance, pause, begin = hosted
+    review = h.root / "workflow/workflow/review.py"
+    review.write_text(
+        "import time\nfrom pathlib import Path\n"
+        "Path('reviewing').touch()\n"
+        "end = time.monotonic() + 8\n"
+        "while not Path('reviewed').exists() and time.monotonic() < end:\n"
+        "    time.sleep(.01)\n" + review.read_text()
+    )
+    if own:
+        run, finish = h.start_run(instance, mode="live")["run_id"], "release"
+        h.until(lambda: (project / "started").exists())
+    else:
+        run, finish = begin["start"]()
+        h.until(lambda: active_calls(h) == [pause["request_id"]])
+    client, workers = h.service.router_client, h.service.router_workers
+    unrelated = threading.Event()
+    local = {
+        "format": "millrace-os-local-request/v1",
+        "operation": "catalog",
+        "request_id": uuid4().hex,
+    }
+    workers.submit("default", local, operation=lambda: unrelated.wait(20))
+    workers.request_shutdown()
+    stopping = threading.Thread(target=h.service.stop)
+    stopping.start()
+
+    def read():
+        return client.inspect_run("default", instance, run)
+
+    other = None
+    try:
+        h.until(lambda: controls(read(), "pause_run"))
+        (project / finish).touch()
+        h.until(lambda: active_calls(h) == [local["request_id"]])
+        paused = read()
+        assert paused["status"] == "paused" and paused["quiescent"]
+        resume = h.request("resume_run", instance, run, version=paused["state_version"])
+        other = subprocess.Popen(
+            [sys.executable, "-c", EXECUTE, str(h.home), json.dumps(resume)]
+        )
+        h.until(lambda: (project / "reviewing").exists())
+        workers.request_shutdown(cancel=True)
+        time.sleep(0.5)
+        resumed = read()
+        assert resumed["inflight_invocations"] and not resumed["cancel_requested"]
+        assert not controls(resumed, "cancel_run")
+    finally:
+        unrelated.set()
+        for name in ("reviewed", finish):
+            (project / name).touch()
+    stopping.join(20)
+    assert not stopping.is_alive()
+    assert other.wait(20) == 0
+    assert read()["status"] == "succeeded"
 
 
 def test_apply_keeps_admission_until_a_queued_accept_settles(hosted):
