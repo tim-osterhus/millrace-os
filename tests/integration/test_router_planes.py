@@ -374,7 +374,8 @@ from millrace_os.service import Service
 root,port=sys.argv[1:];root=Path(root)
 service=Service(ApplicationConfig(config_dir=root/'config',state_dir=root/'os-state',credential_path=root/'config/credentials.json',port=int(port),router_state_homes={'default':root/'core'}))
 service.start()
-(root/'plane-child-ready').write_text(str(os.getpid()))
+(root/'plane-child-pid').write_text(str(os.getpid()))
+(root/'plane-child-pid').rename(root/'plane-child-ready')
 while True: time.sleep(.05)
 """
     child = subprocess.Popen(

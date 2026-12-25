@@ -774,9 +774,24 @@ def test_shutdown_stops_a_run_hosted_by_an_earlier_pause(hosted, control, cancel
     assert state["quiescent"] and not state["inflight_invocations"]
 
 
+def fail_next_stop(monkeypatch, client):
+    """Let the next stop end with an error before Core records it."""
+    execute, failed = client.execute_request, threading.Event()
+
+    def fail_once(home, request, **kwargs):
+        if request["operation"] == "pause_run" and not failed.is_set():
+            failed.set()
+            raise OSError(errno.EMFILE, "too many open files")
+        return execute(home, request, **kwargs)
+
+    monkeypatch.setattr(client, "execute_request", fail_once)
+    return failed
+
+
+@pytest.mark.parametrize("fails", [False, True], ids=["sent", "failed_once"])
 @pytest.mark.parametrize("control", ["start", "accept"])
 def test_shutdown_stops_hosted_work_before_its_next_command(
-    hosted, monkeypatch, control
+    hosted, monkeypatch, control, fails
 ):
     """The run is ready, and the holding call is about to execute it."""
     from millrace.router import controller
@@ -816,6 +831,7 @@ def test_shutdown_stops_hosted_work_before_its_next_command(
     assert before["status"] in {"ready", "running"}
     assert not before["inflight_invocations"]
     stops = len(controls(before, "pause_run"))
+    failed = fail_next_stop(monkeypatch, client) if fails else None
     h.service.request_shutdown()
 
     def stopped():
@@ -824,6 +840,7 @@ def test_shutdown_stops_hosted_work_before_its_next_command(
 
     try:
         h.until(stopped)
+        assert failed is None or failed.is_set()
     finally:
         execute.set()
     h.service.stop()
@@ -1442,8 +1459,9 @@ def test_apply_ends_when_the_controller_dies_during_a_command(foreign, workflow_
     assert not controls(h.read(instance, run), "submit_revision")
 
 
+@pytest.mark.parametrize("fails", [False, True], ids=["sent", "failed_once"])
 def test_shutdown_ends_when_the_controller_dies_after_its_pause(
-    foreign, workflow_files
+    foreign, workflow_files, monkeypatch, fails
 ):
     h, project, instance, run, other = foreign
     client = h.service.router_client
@@ -1462,12 +1480,14 @@ def test_shutdown_ends_when_the_controller_dies_after_its_pause(
     stopping = threading.Thread(target=h.service.stop)
     stopping.start()
     h.until(lambda: applied(2))  # and the one that shutdown sent
+    failed = fail_next_stop(monkeypatch, client) if fails else None
     other.kill()
     other.wait(20)
     stopping.join(10)
     assert not stopping.is_alive()
     state = client.inspect_run("default", instance, run)
     assert applied(3) and not state["inflight_invocations"]
+    assert failed is None or failed.is_set()
     assert state["invocations"][-1]["status"] == "uncertain"
 
 

@@ -624,8 +624,11 @@ class RouterWorkers:
         def refresh(stop):
             # A short known-target stop returned and freed its physical ingress
             # slot. Keep its exact identity while observing the actual receipt;
-            # a later cancel can still enter that slot.
-            if (stop.receipt or {}).get("status") == "queued":
+            # a later cancel can still enter that slot. A stop that failed may
+            # still have reached Core before it could return its receipt.
+            if (stop.receipt or {}).get("status") == "queued" or (
+                stop.receipt is None and stop.joined
+            ):
                 observed = self.client.receipt(
                     stop.home,
                     stop.request["request_id"],
@@ -772,9 +775,13 @@ class RouterWorkers:
                     order.get(stop.request["request_id"], continued) < continued
                 ):
                     stop = None  # work that this service admitted continued the run
-                if stop is not None and (stop.receipt or {}).get("retryable") is True:
-                    # A closing controller refused this stop for good, and may still
-                    # continue the run. Send the stop again under a new request ID.
+                if stop is not None and (
+                    (stop.receipt or {}).get("retryable") is True
+                    or (stop.receipt is None and stop.joined)
+                ):
+                    # A closing controller refused this stop for good, or the stop
+                    # failed before Core recorded it. The run may still continue, so
+                    # send the stop again under a new request ID.
                     if (
                         stop.finished_at is None
                         or time.monotonic() - stop.finished_at < MAX_POLL
