@@ -28,6 +28,8 @@ FOREGROUND = {
     "resume_plane",
     "redirect_plane",
 }
+# Controls of an existing run that can let its work continue after a stop.
+CONTINUES = FOREGROUND - {"start_run", "recover_run"}
 
 
 _CACHED = object()
@@ -588,7 +590,6 @@ class RouterWorkers:
     def drain(self):
         """Resolve queued starts, stop their runs, and seal final ingress atomically."""
         requested = {}
-        stopped = {}  # state version of each run once this service had stopped it
         read_failures = set()
 
         def read_unsettled(exc, target):
@@ -622,21 +623,39 @@ class RouterWorkers:
                 if observed is not None:
                     self._accept_receipt(stop, observed)
 
+        def hosted_by(calls):
+            runs, readable = {}, True
+            for call in calls:
+                try:
+                    runs.update(dict.fromkeys(self._hosted_runs(call)))
+                except Exception as exc:
+                    if read_unsettled(exc, (call.home, call.instance_id)):
+                        readable = False
+            return runs, readable
+
         while True:
             with self._lock:
                 self._retire()
                 active = [call for call in self._calls.values() if not call.joined]
                 tracked = list(self._closing_calls.values())
+                local = {
+                    (call.home, call.request["request_id"]): call.digest
+                    for call in [*self._calls.values(), *tracked]
+                }
             unsettled = False
+            for target, stop in requested.items():
+                # Settle every stop that was sent, even if this service no longer
+                # executes its run. The reads below are then newer than its receipt.
+                try:
+                    refresh(stop)
+                except Exception as exc:
+                    unsettled |= read_unsettled(exc, target)
+                unsettled |= (stop.receipt or {}).get("status") == "queued"
             checked_targets = set()
             # Runs that only a holding call executes. Once it returns, another
             # service may resume them, so earlier evidence never carries over.
-            hosted = {}
-            for call in active:
-                try:
-                    hosted.update(dict.fromkeys(self._hosted_runs(call)))
-                except Exception as exc:
-                    unsettled |= read_unsettled(exc, (call.home, call.instance_id))
+            hosted, readable = hosted_by(active)
+            unsettled |= not readable
             owned = [
                 (call.home, call.instance_id, call.run_id)
                 for call in tracked
@@ -658,15 +677,37 @@ class RouterWorkers:
                     "quiescent"
                 ):
                     continue
-                changed = stopped.get((home, instance_id, run_id), run["state_version"])
-                if (
-                    changed != run["state_version"]
-                    and (home, instance_id, run_id) not in hosted
-                ):
-                    # Intake is closed here, so another service has taken over the
-                    # stopped run. A later signal must not cancel its work.
-                    continue
+                # Core lists controls in the order in which it applies them.
+                order = {}  # request ID: position, for applied and refused controls
+                own_stop = continued = -1
+                own_continuation = True
+                for position, row in enumerate(run.get("controls", [])):
+                    request_id = row["request_id"]
+                    own = row.get("request_digest") == local.get((home, request_id), "")
+                    if row["status"] == "queued":
+                        unsettled |= own  # an admitted control can still take effect
+                        continue
+                    order[request_id] = position
+                    if row["status"] != "applied":
+                        continue
+                    if row["operation"] in {"pause_run", "cancel_run"} and own:
+                        own_stop = position
+                    elif row["operation"] in CONTINUES:
+                        continued, own_continuation = position, own
+                if continued > own_stop and not own_continuation:
+                    # Another service continued the run after this service's last
+                    # stop. Unless a call here still executes it, a signal here must
+                    # not stop that work. The holder can have changed since the first
+                    # look, so only evidence newer than this state counts.
+                    current, readable = hosted_by(active)
+                    if (home, instance_id, run_id) not in current:
+                        unsettled |= not readable
+                        continue
                 stop = requested.get(target)
+                if stop is not None and (
+                    order.get(stop.request["request_id"], continued) < continued
+                ):
+                    stop = None  # work that this service admitted continued the run
                 if stop is None:
                     request = {
                         "format": "millrace-router-request/v2",
@@ -686,11 +727,6 @@ class RouterWorkers:
                             raise
                     unsettled = True
                     continue
-                try:
-                    refresh(stop)
-                except Exception as exc:
-                    unsettled |= read_unsettled(exc, target)
-                    continue
                 if stop.receipt is None or stop.receipt.get("status") == "queued":
                     unsettled = True
                 elif run.get("inflight_invocations"):
@@ -702,20 +738,6 @@ class RouterWorkers:
                         i.get("writer_state") == "running"
                         for i in run.get("invocations", [])
                     )
-                elif run["status"] == "paused":
-                    stopped.setdefault(
-                        (home, instance_id, run_id), run["state_version"]
-                    )
-            for target, stop in requested.items():
-                # This service may no longer execute the run, but a stop that it
-                # sent still settles before shutdown ends.
-                if target not in checked_targets:
-                    try:
-                        refresh(stop)
-                    except Exception as exc:
-                        unsettled |= read_unsettled(exc, target)
-                        continue
-                    unsettled |= (stop.receipt or {}).get("status") == "queued"
             with self._lock:
                 self._retire()
                 current_targets = {
@@ -730,6 +752,7 @@ class RouterWorkers:
                 }
                 if (
                     not unsettled
+                    and not active  # a joined call's last effect was read above
                     and current_targets <= checked_targets
                     and not any(not c.joined for c in self._calls.values())
                 ):

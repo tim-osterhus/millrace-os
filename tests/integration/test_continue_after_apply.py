@@ -868,10 +868,8 @@ def test_cancel_escalates_after_an_external_pause_of_a_hosted_run(hosted):
     assert read()["status"] == "cancelled"
 
 
-@pytest.mark.parametrize("own", [True, False], ids=["started", "hosted"])
-def test_escalation_leaves_a_run_that_another_service_resumed(hosted, own):
-    """This service's holder has returned, but it still drains unrelated work."""
-    h, project, instance, pause, begin = hosted
+def slow_review(h):
+    """Make the second node wait too, so a resumed run has work to execute."""
     review = h.root / "workflow/workflow/review.py"
     review.write_text(
         "import time\nfrom pathlib import Path\n"
@@ -880,14 +878,35 @@ def test_escalation_leaves_a_run_that_another_service_resumed(hosted, own):
         "while not Path('reviewed').exists() and time.monotonic() < end:\n"
         "    time.sleep(.01)\n" + review.read_text()
     )
-    if own:
-        run, finish = h.start_run(instance, mode="live")["run_id"], "release"
-        h.until(lambda: (project / "started").exists())
-    else:
+
+
+@pytest.mark.parametrize("own", ["started", "unobserved", "hosted"])
+def test_escalation_leaves_a_run_that_another_service_resumed(hosted, own, monkeypatch):
+    """This service's holder has returned, but it still drains unrelated work."""
+    h, project, instance, pause, begin = hosted
+    slow_review(h)
+    if own == "hosted":
         run, finish = begin["start"]()
         h.until(lambda: active_calls(h) == [pause["request_id"]])
+    else:
+        run, finish = h.start_run(instance, mode="live")["run_id"], "release"
+        h.until(lambda: (project / "started").exists())
     client, workers = h.service.router_client, h.service.router_workers
-    unrelated = threading.Event()
+    inspect, scan, unrelated = client.inspect_run, threading.Event(), threading.Event()
+
+    def read():
+        return inspect("default", instance, run)
+
+    if own == "unobserved":
+        # The coordinator never sees the paused state between its two scans.
+        def delayed(*args):
+            if threading.current_thread().name == "millrace-os-drain" and (
+                controls(read(), "pause_run")
+            ):
+                assert scan.wait(20)
+            return inspect(*args)
+
+        monkeypatch.setattr(client, "inspect_run", delayed)
     local = {
         "format": "millrace-os-local-request/v1",
         "operation": "catalog",
@@ -897,10 +916,6 @@ def test_escalation_leaves_a_run_that_another_service_resumed(hosted, own):
     workers.request_shutdown()
     stopping = threading.Thread(target=h.service.stop)
     stopping.start()
-
-    def read():
-        return client.inspect_run("default", instance, run)
-
     other = None
     try:
         h.until(lambda: controls(read(), "pause_run"))
@@ -914,18 +929,76 @@ def test_escalation_leaves_a_run_that_another_service_resumed(hosted, own):
         )
         h.until(lambda: (project / "reviewing").exists())
         workers.request_shutdown(cancel=True)
+        scan.set()
         time.sleep(0.5)
         resumed = read()
-        assert resumed["inflight_invocations"] and not resumed["cancel_requested"]
         assert not controls(resumed, "cancel_run")
+        assert resumed["inflight_invocations"] and not resumed["cancel_requested"]
     finally:
         unrelated.set()
+        scan.set()
         for name in ("reviewed", finish):
             (project / name).touch()
     stopping.join(20)
     assert not stopping.is_alive()
     assert other.wait(20) == 0
     assert read()["status"] == "succeeded"
+
+
+def test_shutdown_stops_its_own_resume_that_applies_after_the_pause(
+    hosted, monkeypatch
+):
+    """Another process applies the resume that this service had already admitted."""
+    h, project, instance, _, _ = hosted
+    slow_review(h)
+    run = h.start_run(instance, mode="live")["run_id"]
+    h.until(lambda: (project / "started").exists())
+    assert h.send(h.request("pause_run", instance, run))["status"] == "applied"
+    (project / "release").touch()
+    paused = h.settled(instance, run, "paused")
+    client, workers = h.service.router_client, h.service.router_workers
+    resume = h.request("resume_run", instance, run, version=paused["state_version"])
+    entering, execute = threading.Event(), client.execute_request
+
+    def slow_entry(home, request, **kwargs):
+        if request["request_id"] == resume["request_id"]:
+            assert entering.wait(20)
+        return execute(home, request, **kwargs)
+
+    def read():
+        return client.inspect_run("default", instance, run)
+
+    monkeypatch.setattr(client, "execute_request", slow_entry)
+    workers.submit("default", resume)
+    workers.request_shutdown()
+    stopping = threading.Thread(target=h.service.stop)
+    stopping.start()
+    other = None
+    try:
+        h.until(lambda: len(controls(read(), "pause_run")) == 2)
+        h.until(lambda: active_calls(h) == [resume["request_id"]])
+        other = subprocess.Popen(
+            [sys.executable, "-c", EXECUTE, str(h.home), json.dumps(resume)]
+        )
+        h.until(lambda: (project / "reviewing").exists())
+        entering.set()
+        h.until(lambda: read()["controls"][-1]["operation"] == "pause_run")
+        assert stopping.is_alive()  # its admitted work is still executing
+        (project / "reviewed").touch()
+        stopping.join(20)
+        assert not stopping.is_alive()
+    finally:
+        entering.set()
+        (project / "reviewed").touch()
+        assert other is None or other.wait(20) == 0
+    final = read()
+    assert not final["inflight_invocations"]
+    assert [row["operation"] for row in final["controls"]] == [
+        "pause_run",
+        "pause_run",
+        "resume_run",
+        "pause_run",
+    ]
 
 
 def test_apply_keeps_admission_until_a_queued_accept_settles(hosted):
