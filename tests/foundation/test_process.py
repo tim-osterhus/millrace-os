@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import fcntl
 import os
 import subprocess
 import sys
@@ -81,28 +82,34 @@ def test_unsupported_platform_fails_closed(monkeypatch):
         process.ProcessIdentity.current()
 
 
-def test_only_a_live_direct_child_is_this_process_own() -> None:
-    script = (
-        "import subprocess, sys\n"
-        "child = subprocess.Popen([sys.executable, '-c', 'input()'], "
-        "stdin=subprocess.PIPE)\n"
-        "print(child.pid, flush=True)\n"
-        "input()\n"
-        "child.communicate()\n"
+def test_only_the_lock_holder_reports_that_it_holds_it(tmp_path) -> None:
+    path = tmp_path / "lock"
+    assert not process.holds_lock(path)
+    held = (
+        "import fcntl, sys; lock = open(sys.argv[1], 'a'); "
+        "fcntl.flock(lock, fcntl.LOCK_EX"
     )
+    with open(path, "a") as lock, open(path, "a") as other:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        assert process.holds_lock(path)
+        # The check neither released the lock nor passed it to the other file.
+        with pytest.raises(BlockingIOError):
+            fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        refused = subprocess.run(
+            [sys.executable, "-c", held + " | fcntl.LOCK_NB)", str(path)],
+            capture_output=True,
+        )
+        assert b"BlockingIOError" in refused.stderr
+    assert not process.holds_lock(path)
     child = subprocess.Popen(
-        [sys.executable, "-c", script],
+        [sys.executable, "-c", held + "); print(1, flush=True); input()", str(path)],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         text=True,
     )
     try:
-        assert child.stdout is not None
-        grandchild = int(child.stdout.readline())
-        assert process.is_own_child(child.pid)
-        assert not process.is_own_child(grandchild)
+        assert child.stdout is not None and child.stdout.readline()
+        with open(path):  # open here, but held by the other process
+            assert not process.holds_lock(path)
     finally:
         child.communicate("\n", timeout=10)
-    assert not process.is_own_child(child.pid)
-    for unknown in (os.getpid(), os.getppid(), 0, -1, None, True, "1"):
-        assert not process.is_own_child(unknown)

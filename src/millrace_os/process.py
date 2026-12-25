@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import errno
+import fcntl
 import json
 import os
 import shlex
@@ -54,7 +55,7 @@ class _BSDInfo(ctypes.Structure):
     ]
 
 
-def _bsd_info(pid: int) -> _BSDInfo:
+def _birth(pid: int) -> str:
     library = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
     function = library.proc_pidinfo
     function.argtypes = [
@@ -73,30 +74,30 @@ def _bsd_info(pid: int) -> _BSDInfo:
         raise ProcessIdentityError(f"native identity unavailable for process {pid}")
     if info.prefix[3] != pid or not info.seconds:
         raise ProcessIdentityError("native process identity is malformed")
-    return info
-
-
-def _birth(pid: int) -> str:
-    info = _bsd_info(pid)
     if info.prefix[1] == 5:  # SZOMB: exited, waiting for its parent to reap.
         raise ProcessNotFoundError(f"process {pid} has exited")
     return f"{info.seconds}:{info.microseconds:06d}"
 
 
-def is_own_child(pid: object) -> bool:
-    """Whether this process started the live process `pid`; unknown is False."""
-    if type(pid) is not int or pid <= 0:
-        return False
+def holds_lock(path: Path) -> bool:
+    """Whether this process holds an exclusive `flock` on `path`; unknown is False.
+
+    A lock belongs to the open file that took it. Locking that file again succeeds
+    and changes nothing, while another holder makes any other open file refuse.
+    """
     try:
-        if sys.platform == "darwin":
-            parent = int(_bsd_info(pid).prefix[4])
-        else:
-            # The name field may hold spaces or parentheses; state and ppid follow it.
-            stat = Path(f"/proc/{pid}/stat").read_bytes()
-            parent = int(stat[stat.rindex(b")") + 1 :].split()[1])
-    except (OSError, ValueError, IndexError, ProcessIdentityError):
+        wanted = os.stat(path)
+        names = os.listdir("/dev/fd")
+    except (OSError, ValueError):
         return False
-    return parent == os.getpid()
+    for name in names:
+        try:
+            if os.path.samestat(os.fstat(int(name)), wanted):
+                fcntl.flock(int(name), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return True
+        except (OSError, ValueError):
+            continue  # closed meanwhile, or open here but held elsewhere
+    return False
 
 
 def _ps_identity(pid: int) -> tuple[int, int, int, str, str, str]:

@@ -7,9 +7,12 @@ import hashlib
 import importlib
 import json
 import re
+import threading
 from contextlib import contextmanager
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
+
+from .process import holds_lock
 
 __all__ = ["RouterClient", "RouterUnavailable", "request_digest"]
 
@@ -60,6 +63,7 @@ class RouterClient:
 
     def __init__(self, homes: dict[str, Path]) -> None:
         self.homes = dict(homes)
+        self._exclusion = threading.Lock()
 
     def state_home(self, home: str) -> Path:
         try:
@@ -139,6 +143,16 @@ class RouterClient:
             home, "execute_request", copy.deepcopy(request), on_started=on_started
         )
 
+    def holds_controller(self, home, instance_id):
+        """Whether a call in this process holds the instance's controller.
+
+        Core has no public answer. The file is its cooperative controller lock;
+        without it this reports False.
+        """
+        state = self.state_home(home) / "instances" / str(instance_id)
+        with self._exclusion:  # a snapshot below holds the same lock for a moment
+            return holds_lock(state / ".controller.lock")
+
     def controller_is_clear(self, home, instance_id, run_id, state_version):
         """Whether no process holds this instance's controller at this version.
 
@@ -163,6 +177,7 @@ class RouterClient:
         """
         try:
             with (
+                self._exclusion,
                 self._typed_refusals(),
                 self._control().exclusive_run_snapshot(
                     instance_id,

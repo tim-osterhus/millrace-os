@@ -12,7 +12,6 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
 from .contracts import Error, RouterCallObservation, RouterCallObservationV2
-from .process import is_own_child
 from .router_client import FIRST_POLL, MAX_POLL, RouterUnavailable, request_digest
 
 __all__ = ["RouterWorkers"]
@@ -61,8 +60,6 @@ class OwnedCall:
     run_id: str | None = None
     # Shutdown stops the runs of calls that own work, never of pure observers.
     owns_run: bool = True
-    # Runs whose start Core reported to this call, so it began executing them.
-    started_runs: set = field(default_factory=set)
 
 
 class RouterWorkers:
@@ -211,7 +208,7 @@ class RouterWorkers:
         return (call.receipt or {}).get("status") in {"applied", "refused"}
 
     def _hosted_runs(self, call):
-        """Runs that this active call executes for Core besides its own request.
+        """Runs that this active call may execute for Core besides its own request.
 
         The call that holds Core's controller also serves controls queued by other
         calls, so it can execute a run that none of the tracked calls names. An
@@ -224,35 +221,13 @@ class RouterWorkers:
         ):
             # A local call that owns no run only observes. It never enters Core.
             return []
-
-        def executes(run):
-            if run["id"] in call.started_runs and run["status"] != "paused":
-                return True
-            # A paused run can still have a command, which only a cancel interrupts.
-            return self._executes_here(
-                self.client.inspect_run(call.home, call.instance_id, run["id"])
-            )
-
-        runs = [
-            run["id"]
+        if not self.client.holds_controller(call.home, call.instance_id):
+            return []
+        return [
+            (call.home, call.instance_id, run["id"])
             for run in self.client.inspect_instance(call.home, call.instance_id)["runs"]
-            if run["status"] in {"ready", "running", "paused"} and executes(run)
+            if run["status"] in {"ready", "running", "paused"}
         ]
-        if call.done.is_set():
-            return []  # it had already released the controller
-        return [(call.home, call.instance_id, run_id) for run_id in runs]
-
-    @staticmethod
-    def _executes_here(run):
-        """Whether this process runs a command of this run.
-
-        Core's holder is the parent of every command it executes. This stays exact
-        after a call released the controller but has not returned yet.
-        """
-        return any(
-            row.get("status") == "active" and is_own_child(row.get("pid"))
-            for row in run.get("invocations", [])
-        )
 
     def own_run(self):
         """Claim the current call's run before its first effect.
@@ -302,7 +277,6 @@ class RouterWorkers:
             call.started = True
 
             def started(receipt):
-                call.started_runs.add(receipt.get("run_id"))
                 # A holding call also reports starts that other calls queued. Its
                 # own target must stay, or its receipt could never be found.
                 if call.request["operation"] != "start_run" or call.run_id is not None:
@@ -625,6 +599,7 @@ class RouterWorkers:
     def drain(self):
         """Resolve queued starts, stop their runs, and seal final ingress atomically."""
         requested = {}
+        recovered = {}  # target: commands whose dead controller a stop replaced
         read_failures = set()
 
         def read_unsettled(exc, target):
@@ -701,7 +676,7 @@ class RouterWorkers:
                 except Exception as exc:
                     unsettled |= read_unsettled(exc, target)
             checked_targets = set()
-            # Runs that only a holding call executes. Once it returns, another
+            # Runs that a holding call may execute. Once it returns, another
             # service may resume them, so earlier evidence never carries over.
             hosted = {}
             for call in active:
@@ -732,11 +707,10 @@ class RouterWorkers:
                 own_stop = continued = -1
                 own_continuation, undecided = True, False
                 states = {}
-                here = (
-                    home,
-                    instance_id,
-                    run_id,
-                ) in hosted or self._executes_here(run)
+                # The holder supervises every process that a command started, also
+                # after the command itself exited.
+                here = self.client.holds_controller(home, instance_id)
+                executing = here and bool(run.get("inflight_invocations"))
                 for position, row in enumerate(run.get("controls", [])):
                     request_id = row["request_id"]
                     call = local.get((home, request_id))
@@ -749,9 +723,9 @@ class RouterWorkers:
                         and row["status"] == "applied"
                         and row["operation"] in CONTINUES
                     ):
-                        # Which controller applied it? A call that holds it soon
-                        # runs a command here or returns. One that queued behind
-                        # another service's controller returns `queued`.
+                        # Which controller applied it? No call here holds one now,
+                        # so this call is returning: with `queued` if it left the
+                        # request to another service's controller.
                         if not call.done.is_set():
                             undecided = True
                         elif (
@@ -776,11 +750,11 @@ class RouterWorkers:
                 if (
                     continued > own_stop
                     and not own_continuation
-                    and not self._executes_here(run)
+                    and not executing
                 ):
                     # Another service continued the run after this service's last
-                    # stop. Unless a command in this very state is a child of this
-                    # process, a signal here must not stop that work.
+                    # stop. Unless a call here executes it, a signal here must not
+                    # stop that work.
                     continue
                 # A continuation makes the run this service's work only once Core
                 # applies it. Refused, it may name a foreign run. One that
@@ -790,8 +764,8 @@ class RouterWorkers:
                     other = call.request["operation"] not in CONTINUES
                     status = states.get(call.request["request_id"])
                     claims.add("applied" if other and status is None else status)
-                if (home, instance_id, run_id) not in hosted and (
-                    "applied" not in claims
+                if "applied" not in claims and not (
+                    executing and (home, instance_id, run_id) in hosted
                 ):
                     continue
                 stop = requested.get(target)
@@ -817,6 +791,20 @@ class RouterWorkers:
                     unsettled = True
                 elif run.get("inflight_invocations"):
                     unsettled = True
+                    inflight = run["inflight_invocations"]
+                    if (
+                        stop.joined
+                        and not here
+                        and recovered.get(target) != inflight
+                        and self.client.controller_is_gone(
+                            home, instance_id, run_id, run["state_version"]
+                        )
+                    ):
+                        # Its controller died after it applied this stop. The next
+                        # one records the interrupted command as uncertain.
+                        send(target)
+                        if requested[target] is not stop:
+                            recovered[target] = inflight
                 elif not run.get("quiescent"):
                     # Retained uncertain writers are Core truth, not live OS
                     # workers to invent or kill. They remain visible on restart.

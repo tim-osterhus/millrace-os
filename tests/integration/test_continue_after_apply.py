@@ -1383,6 +1383,82 @@ def test_apply_ends_when_the_controller_dies_during_a_command(foreign, workflow_
     assert not controls(h.read(instance, run), "submit_revision")
 
 
+def test_shutdown_ends_when_the_controller_dies_after_its_pause(
+    foreign, workflow_files
+):
+    h, project, instance, run, other = foreign
+    client = h.service.router_client
+    version = client.inspect_run("default", instance, run)["state_version"]
+    body = opt_in_body(instance, run, version)
+    identity = draft(h, expanded(workflow_files(wait=True)))
+    endpoint = f"/api/v1/router/drafts/{identity}/apply"
+    assert h.http.post(endpoint, json=body).status_code == 202
+
+    def applied(count):
+        rows = controls(client.inspect_run("default", instance, run), "pause_run")
+        return [row["status"] for row in rows] == ["applied"] * count
+
+    h.until(lambda: applied(1))  # the Apply's own
+    h.service.request_shutdown()
+    stopping = threading.Thread(target=h.service.stop)
+    stopping.start()
+    h.until(lambda: applied(2))  # and the one that shutdown sent
+    other.kill()
+    other.wait(20)
+    stopping.join(10)
+    assert not stopping.is_alive()
+    state = client.inspect_run("default", instance, run)
+    assert applied(3) and not state["inflight_invocations"]
+    assert state["invocations"][-1]["status"] == "uncertain"
+
+
+def test_shutdown_stops_work_that_outlives_its_command(router_harness, workflow_files):
+    """Core supervises the whole process group, also after its root exited."""
+    h = router_harness
+    workflow, project = h.flow(wait=True)
+    instance = h.create(workflow, project)
+    run = h.start_run(instance, mode="live")["run_id"]
+    h.until(lambda: (project / "started").exists())
+    files = expanded(workflow_files(wait=True))
+    helper = (
+        "from pathlib import Path\nimport time\nPath('helping').touch()\n"
+        "time.sleep(20)\nPath('effect').touch()\n"
+    )
+    files["archive.py"] = (
+        "import subprocess, sys\n"
+        f"subprocess.Popen([sys.executable, '-c', {helper!r}])\n" + files["archive.py"]
+    )
+    body = opt_in_body(instance, run, h.read(instance, run)["state_version"])
+    endpoint = f"/api/v1/router/drafts/{draft(h, files)}/apply"
+    assert h.http.post(endpoint, json=body).status_code == 202
+    h.until(lambda: h.read(instance, run)["run_gate"])
+    (project / "release").touch()
+    h.until(lambda: (project / "helping").exists())
+    accept = finished_apply(h, endpoint, body)["continuation"]["accept_request_id"]
+    h.until(lambda: active_calls(h) == [accept])
+    [root] = [
+        row["pid"]
+        for row in h.read(instance, run)["invocations"]
+        if row["status"] == "active"
+    ]
+
+    def exited():
+        try:
+            os.kill(root, 0)
+        except ProcessLookupError:
+            return True
+
+    h.until(exited)
+    h.service.router_workers.request_shutdown(cancel=True)
+    stopping = threading.Thread(target=h.service.stop)
+    stopping.start()
+    stopping.join(5)
+    assert not stopping.is_alive()
+    state = h.service.router_client.inspect_run("default", instance, run)
+    assert controls(state, "cancel_run") and state["status"] == "cancelled"
+    assert not (project / "effect").exists()
+
+
 def test_slow_controller_is_not_mistaken_for_a_dead_one(foreign):
     h, project, instance, run, other = foreign
     client, workers = h.service.router_client, h.service.router_workers
@@ -1488,11 +1564,12 @@ def test_later_start_does_not_name_a_refused_starts_run(router_harness, monkeypa
         "status": "refused",
     }
     client, workers = h.service.router_client, h.service.router_workers
-    observed, leave = threading.Event(), threading.Event()
+    observed, started, leave = (threading.Event() for _ in range(3))
 
     def refuse(home, body, on_started):
         assert observed.wait(5)
         on_started({"instance_id": instance, "run_id": "1" * 32})
+        started.set()
         assert leave.wait(5)
         return refused
 
@@ -1501,7 +1578,7 @@ def test_later_start_does_not_name_a_refused_starts_run(router_harness, monkeypa
     call = workers.submit("default", request)
     h.until(lambda: call.receipt)
     observed.set()
-    h.until(lambda: call.started_runs)
+    assert started.wait(5)
     assert call.run_id is None
     leave.set()
     assert call.done.wait(5) and call.run_id is None
