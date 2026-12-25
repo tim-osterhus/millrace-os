@@ -30,9 +30,6 @@ FOREGROUND = {
 }
 # Controls of an existing run that can let its work continue after a stop.
 CONTINUES = FOREGROUND - {"start_run", "recover_run"}
-# A live controller polls its queue many times a second. A control that stays queued
-# this many seconds has lost its controller, and only a new one can settle it.
-ABANDONED_AFTER = 5.0
 
 
 _CACHED = object()
@@ -85,7 +82,6 @@ class RouterWorkers:
         self._closing = False
         self._sealed = False
         self._closing_calls = {}
-        self._returned_queued = {}
         self._cancel = threading.Event()
         self.admission_guard = None
 
@@ -298,6 +294,8 @@ class RouterWorkers:
                 if call.request["operation"] != "start_run" or call.run_id is not None:
                     return
                 with self._lock:
+                    if self._settled(call):
+                        return  # its own receipt already named its run, or none
                     call.instance_id = receipt.get("instance_id") or call.instance_id
                     call.run_id = receipt.get("run_id") or call.run_id
                 self._accept_receipt(call, receipt)
@@ -328,15 +326,6 @@ class RouterWorkers:
             )
         finally:
             self._release(call)
-            if (
-                call.request["operation"] in CONTINUES
-                and (call.receipt or {}).get("status") == "queued"
-            ):
-                # Another controller has yet to apply it. Only shutdown reads this.
-                with self._lock:
-                    self._returned_queued[id(call)] = call
-                    for old in list(self._returned_queued)[:-128]:
-                        del self._returned_queued[old]
             call.finished_at = time.monotonic()
             call.done.set()
 
@@ -594,7 +583,6 @@ class RouterWorkers:
                 raise RouterUnavailable("router_busy", 429)
             self._closing = self._sealed = False
             self._closing_calls.clear()
-            self._returned_queued.clear()
             self._cancel.clear()
 
     def request_shutdown(self, *, cancel=False):
@@ -623,10 +611,6 @@ class RouterWorkers:
     def drain(self):
         """Resolve queued starts, stop their runs, and seal final ingress atomically."""
         requested = {}
-        with self._lock:
-            undecided = list(self._returned_queued.values())
-        pending = []  # continuations that were still queued when shutdown looked
-        queued_since = {}
         read_failures = set()
 
         def read_unsettled(exc, target):
@@ -660,6 +644,24 @@ class RouterWorkers:
                 if observed is not None:
                     self._accept_receipt(stop, observed)
 
+        def send(target):
+            home, instance_id, run_id, op = target
+            request = {
+                "format": "millrace-router-request/v2",
+                "operation": op,
+                "instance_id": instance_id,
+                "run_id": run_id,
+                "plane_id": None,
+                "request_id": uuid.uuid4().hex,
+                "expected_state_version": None,
+                "payload": {},
+            }
+            try:
+                requested[target] = self.submit(home, request, bypass_guard=True)
+            except RouterUnavailable as exc:
+                if exc.code != "router_busy":
+                    raise
+
         while True:
             with self._lock:
                 self._retire()
@@ -670,28 +672,20 @@ class RouterWorkers:
                     for call in [*self._calls.values(), *tracked]
                 }
             unsettled = False
-            for target, stop in requested.items():
+            for target, stop in list(requested.items()):
                 # Settle every stop that was sent, even if this service no longer
                 # executes its run. The reads below are then newer than its receipt.
                 try:
                     refresh(stop)
+                    if (stop.receipt or {}).get("status") != "queued":
+                        continue
+                    unsettled = True
+                    if stop.joined and self.client.queue_is_abandoned(*target[:3]):
+                        # Its controller died. Core settles the whole queue once the
+                        # same stop enters again under a new request ID.
+                        send(target)
                 except Exception as exc:
                     unsettled |= read_unsettled(exc, target)
-                unsettled |= (stop.receipt or {}).get("status") == "queued"
-            for call in list(undecided):
-                try:
-                    refresh(call)
-                except Exception as exc:
-                    if read_unsettled(exc, (call.home, call.instance_id, call.run_id)):
-                        unsettled = True
-                        continue
-                else:
-                    if not self._settled(call):
-                        pending.append(call)
-                # A settled one already belongs to the controller that applied it.
-                undecided.remove(call)
-            tracked += pending
-            local.update({(c.home, c.request["request_id"]): c.digest for c in pending})
             checked_targets = set()
             # Runs that only a holding call executes. Once it returns, another
             # service may resume them, so earlier evidence never carries over.
@@ -730,7 +724,6 @@ class RouterWorkers:
                     if own:
                         states[request_id] = row["status"]
                     if row["status"] == "queued":
-                        unsettled |= own  # an admitted control can still take effect
                         continue
                     order[request_id] = position
                     if row["status"] != "applied":
@@ -749,7 +742,8 @@ class RouterWorkers:
                     # process, a signal here must not stop that work.
                     continue
                 # A continuation makes the run this service's work only once Core
-                # applies it. Refused or still pending, it may name a foreign run.
+                # applies it. Refused, it may name a foreign run. Returned while
+                # queued, it is left to the controller that took it.
                 claims = set()
                 for call in owned.get((home, instance_id, run_id), []):
                     other = call.request["operation"] not in CONTINUES
@@ -758,11 +752,7 @@ class RouterWorkers:
                 if (home, instance_id, run_id) not in hosted and (
                     "applied" not in claims
                 ):
-                    since = queued_since.setdefault(target[:3], time.monotonic())
-                    if "queued" not in claims or (
-                        time.monotonic() - since < ABANDONED_AFTER
-                    ):
-                        continue
+                    continue
                 stop = requested.get(target)
                 if stop is not None and (
                     order.get(stop.request["request_id"], continued) < continued
@@ -779,22 +769,7 @@ class RouterWorkers:
                         continue
                     stop = None
                 if stop is None:
-                    request = {
-                        "format": "millrace-router-request/v2",
-                        "operation": op,
-                        "instance_id": instance_id,
-                        "run_id": run_id,
-                        "plane_id": None,
-                        "request_id": uuid.uuid4().hex,
-                        "expected_state_version": None,
-                        "payload": {},
-                    }
-                    try:
-                        stop = self.submit(home, request, bypass_guard=True)
-                        requested[target] = stop
-                    except RouterUnavailable as exc:
-                        if exc.code != "router_busy":
-                            raise
+                    send(target)
                     unsettled = True
                     continue
                 if stop.receipt is None or stop.receipt.get("status") == "queued":

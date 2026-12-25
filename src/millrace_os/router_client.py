@@ -166,6 +166,25 @@ class RouterClient:
                 return False
             raise
 
+    def queue_is_abandoned(self, home, instance_id, run_id):
+        """Whether controls are queued although no process holds the controller."""
+        if not self._supports("exclusive_run_snapshot", 2):
+            return False  # earlier releases cannot tell; a later control settles it
+        version = self.inspect_run(home, instance_id, run_id)["state_version"]
+        try:
+            with (
+                self._typed_refusals(),
+                self._control().exclusive_run_snapshot(
+                    instance_id,
+                    run_id,
+                    state_home=self.state_home(home),
+                    expected_state_version=version,
+                ),
+            ):
+                return False
+        except RouterUnavailable as exc:
+            return exc.code == "core_queued_controls"
+
     def receipt(
         self, home, request_id, *, instance_id=None, run_id=None, bounded=False
     ):

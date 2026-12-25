@@ -1012,41 +1012,30 @@ def paused_before_review(h, project, instance):
     return run, h.request("resume_run", instance, run, version=state["state_version"])
 
 
-def test_shutdown_stops_a_resume_that_returned_while_queued(hosted, router_factory):
-    """Another service's controller applies it only after this shutdown began."""
+def test_returned_queued_resume_belongs_to_the_controller_that_took_it(
+    hosted, router_factory
+):
+    """The other service applies and executes it, before or after this shutdown."""
     h, project, instance, pause, begin = hosted
     run, resume = paused_before_review(h, project, instance)
-    client, workers = h.service.router_client, h.service.router_workers
     other = router_factory("other", homes={"default": h.home})
     other.service.router_workers.submit("default", pause, bypass_guard=True)
     assert begin["entered"].wait(5)
-    call = workers.submit("default", resume)
+    call = h.service.router_workers.submit("default", resume)
     assert call.done.wait(5) and call.receipt["status"] == "queued"
-    time.sleep(0.5)  # its watcher would have ended by now
-    workers.request_shutdown()
+    h.until(lambda: not active_calls(h))
+    h.service.router_workers.request_shutdown(cancel=True)
     stopping = threading.Thread(target=h.service.stop)
     stopping.start()
-    try:
-        time.sleep(0.5)
-        assert stopping.is_alive()
-        begin["serve"].set()
-
-        def stopped():
-            rows = client.inspect_run("default", instance, run)["controls"]
-            return [(r["operation"], r["status"]) for r in rows[-2:]] == [
-                ("resume_run", "applied"),
-                ("pause_run", "applied"),
-            ]
-
-        h.until(stopped)
-    finally:
-        begin["serve"].set()
-        (project / "reviewed").touch()
-    stopping.join(20)
+    stopping.join(5)
     assert not stopping.is_alive()
-    final = client.inspect_run("default", instance, run)
-    assert not final["inflight_invocations"]
-    assert final["status"] in {"paused", "succeeded"}
+    begin["serve"].set()
+    (project / "reviewed").touch()
+    final = other.settled(instance, run, "succeeded")
+    assert [row["operation"] for row in final["controls"]] == [
+        "pause_run",
+        "resume_run",
+    ]
 
 
 def test_shutdown_replaces_a_stop_that_a_closing_controller_refused(closing):
@@ -1125,29 +1114,59 @@ def test_refused_resume_does_not_claim_the_run_it_named(foreign):
     assert client.inspect_run("default", instance, run)["status"] == "succeeded"
 
 
-def test_shutdown_settles_a_resume_whose_controller_was_killed(foreign, monkeypatch):
-    from millrace_os import router_workers
+def test_shutdown_settles_its_stop_whose_controller_was_killed(foreign):
+    """Nothing else enters Core here, so shutdown has to settle its own queue."""
+    h, project, instance, run, other = foreign
+    client, workers = h.service.router_client, h.service.router_workers
+    applying = threading.Event()
+    local = {
+        "format": "millrace-os-local-request/v1",
+        "operation": "apply",
+        "instance_id": instance,
+        "run_id": run,
+        "request_id": uuid4().hex,
+    }
+    workers.submit("default", local, operation=lambda: applying.wait(20))
+    other.send_signal(signal.SIGSTOP)
+    stopping = threading.Thread(target=h.service.stop)
+    stopping.start()
 
-    monkeypatch.setattr(router_workers, "ABANDONED_AFTER", 0.5)
+    def pauses():
+        rows = controls(client.inspect_run("default", instance, run), "pause_run")
+        return [row["status"] for row in rows]
+
+    h.until(lambda: pauses() == ["queued"])
+    time.sleep(0.5)
+    assert pauses() == ["queued"]  # a live controller is only waited for
+    applying.set()
+    other.kill()
+    other.wait(20)
+    (project / "release").touch()
+    stopping.join(20)
+    assert not stopping.is_alive()
+    assert "queued" not in pauses() and len(pauses()) == 2
+
+
+def test_slow_controller_is_not_mistaken_for_a_dead_one(foreign):
     h, project, instance, run, other = foreign
     client, workers = h.service.router_client, h.service.router_workers
     version = client.inspect_run("default", instance, run)["state_version"]
     other.send_signal(signal.SIGSTOP)
-    call = workers.submit(
-        "default", h.request("resume_run", instance, run, version=version)
-    )
-    assert call.done.wait(5) and call.receipt["status"] == "queued"
-    h.until(lambda: not active_calls(h))
-    other.kill()
-    other.wait(20)
+    try:
+        assert not client.queue_is_abandoned("default", instance, run)
+        resume = h.request("resume_run", instance, run, version=version + 5)
+        call = workers.submit("default", resume)
+        assert call.done.wait(5) and call.receipt["status"] == "queued"
+        assert not client.queue_is_abandoned("default", instance, run)
+        workers.request_shutdown(cancel=True)
+        h.service.stop()
+    finally:
+        other.send_signal(signal.SIGCONT)
     (project / "release").touch()
-    stopping = threading.Thread(target=h.service.stop)
-    stopping.start()
-    stopping.join(20)
-    assert not stopping.is_alive()
-    state = client.inspect_run("default", instance, run)
-    assert all(row["status"] != "queued" for row in state["controls"])
-    assert not state["inflight_invocations"]
+    assert other.wait(20) == 0
+    final = client.inspect_run("default", instance, run)
+    assert final["status"] == "succeeded"
+    assert [row["status"] for row in final["controls"]] == ["refused"]
 
 
 def test_returned_resume_of_an_unknown_run_blocks_nothing(foreign, monkeypatch):
@@ -1216,6 +1235,40 @@ def test_refused_start_does_not_keep_an_earlier_queued_runs_id(
     call = h.service.router_workers.submit("default", request)
     assert call.done.wait(5)
     assert call.receipt["status"] == "refused" and call.run_id is None
+
+
+def test_later_start_does_not_name_a_refused_starts_run(router_harness, monkeypatch):
+    """The refusal is observed first; the same holder then starts another run."""
+    from millrace_os.router_client import request_digest
+
+    h = router_harness
+    instance = h.create(*h.flow())
+    request = h.request("start_run", instance, version=1)
+    refused = {
+        "request_id": request["request_id"],
+        "request_digest": request_digest(request),
+        "instance_id": instance,
+        "run_id": None,
+        "status": "refused",
+    }
+    client, workers = h.service.router_client, h.service.router_workers
+    observed, leave = threading.Event(), threading.Event()
+
+    def refuse(home, body, on_started):
+        assert observed.wait(5)
+        on_started({"instance_id": instance, "run_id": "1" * 32})
+        assert leave.wait(5)
+        return refused
+
+    monkeypatch.setattr(client, "receipt", lambda *args, **kwargs: refused)
+    monkeypatch.setattr(client, "execute_request", refuse)
+    call = workers.submit("default", request)
+    h.until(lambda: call.receipt)
+    observed.set()
+    h.until(lambda: call.started_runs)
+    assert call.run_id is None
+    leave.set()
+    assert call.done.wait(5) and call.run_id is None
 
 
 @pytest.mark.parametrize("later", ["new_run", "resumed_run"])
