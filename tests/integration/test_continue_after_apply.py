@@ -1,7 +1,10 @@
 """Ownership, admission and status of execution continued by an opted-in Apply."""
 
+import fcntl
 import json
+import os
 import signal
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -1090,6 +1093,30 @@ def foreign(router_harness):
         other.wait(20)
 
 
+def freeze(h, instance, other):
+    """Stop a controller process while it holds only Core's controller lock.
+
+    Frozen inside one of Core's short command or store locks, it would block every
+    other caller, which is not the state that these tests are about.
+    """
+    state = h.home / "instances" / instance
+    while True:
+        other.send_signal(signal.SIGSTOP)
+        os.waitpid(other.pid, os.WUNTRACED)
+        store = sqlite3.connect(state / "state.sqlite3", timeout=0)
+        try:
+            with open(state / ".commands.lock") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                store.execute("BEGIN IMMEDIATE")
+                store.rollback()
+            return
+        except (BlockingIOError, sqlite3.OperationalError):
+            other.send_signal(signal.SIGCONT)
+            time.sleep(0.01)
+        finally:
+            store.close()
+
+
 def test_refused_resume_does_not_claim_the_run_it_named(foreign):
     h, project, instance, run, other = foreign
     client, workers = h.service.router_client, h.service.router_workers
@@ -1127,7 +1154,7 @@ def test_shutdown_settles_its_stop_whose_controller_was_killed(foreign):
         "request_id": uuid4().hex,
     }
     workers.submit("default", local, operation=lambda: applying.wait(20))
-    other.send_signal(signal.SIGSTOP)
+    freeze(h, instance, other)
     stopping = threading.Thread(target=h.service.stop)
     stopping.start()
 
@@ -1147,11 +1174,185 @@ def test_shutdown_settles_its_stop_whose_controller_was_killed(foreign):
     assert "queued" not in pauses() and len(pauses()) == 2
 
 
+HOLD = """
+import json, pathlib, sys, time
+from millrace.router.controller import Controller
+from millrace_plus.router.control import execute_request
+
+home, request, folder = pathlib.Path(sys.argv[1]), json.loads(sys.argv[2]), sys.argv[3]
+begin = Controller.release_terminal_hold
+
+def hold(controller):
+    pathlib.Path(folder, "holding").touch()
+    while not pathlib.Path(folder, "serve").exists():
+        time.sleep(0.01)
+    return begin(controller)
+
+Controller.release_terminal_hold = hold
+execute_request(request, state_home=home)
+"""
+
+
+@pytest.fixture
+def holder(router_harness):
+    """Another process that holds the controller, then serves what is queued."""
+    h = router_harness
+    workflow, project = h.flow(wait=True)
+    instance = h.create(workflow, project)
+    (project / "release").touch()
+    old = h.start_run(instance, mode="live")["run_id"]
+    h.settled(instance, old, "succeeded")
+    for name in ("release", "started"):
+        (project / name).unlink()
+    processes = []
+
+    def hold():
+        request = json.dumps(h.request("pause_run", instance, old))
+        processes.append(
+            subprocess.Popen(
+                [sys.executable, "-c", HOLD, str(h.home), request, str(project)]
+            )
+        )
+        h.until(lambda: (project / "holding").exists())
+        return processes[0]
+
+    try:
+        yield h, project, instance, hold
+    finally:
+        for name in ("serve", "release", "reviewed", "first.finish"):
+            (project / name).touch()
+        for process in processes:
+            process.wait(20)
+
+
+def test_apply_hands_the_run_over_with_its_queued_accept(
+    holder, workflow_files, monkeypatch
+):
+    h, project, instance, hold = holder
+    client, workers = h.service.router_client, h.service.router_workers
+    run = h.start_run(instance, mode="live")["run_id"]
+    h.until(lambda: (project / "started").exists())
+    execute = client.execute_request
+
+    def queued(home, request, **kwargs):
+        if request["operation"] == "accept_revision":
+            hold()
+        return execute(home, request, **kwargs)
+
+    monkeypatch.setattr(client, "execute_request", queued)
+    body = opt_in_body(instance, run, h.read(instance, run)["state_version"])
+    identity = draft(h, held(workflow_files(wait=True), "first"))
+    endpoint = f"/api/v1/router/drafts/{identity}/apply"
+    assert h.http.post(endpoint, json=body).status_code == 202
+    h.until(lambda: h.read(instance, run)["run_gate"])
+    (project / "release").touch()
+    h.until(lambda: accepts(h.read(instance, run)))
+    h.until(lambda: active_calls(h) == [body["request_id"]])
+    workers.request_shutdown(cancel=True)
+    stopping = threading.Thread(target=h.service.stop)
+    stopping.start()
+    time.sleep(0.5)
+    assert stopping.is_alive()  # the Apply still observes its accept
+    (project / "serve").touch()
+    h.until(lambda: (project / "first.runs").exists())
+    stopping.join(10)
+    assert not stopping.is_alive()
+    state = client.inspect_run("default", instance, run)
+    assert not controls(state, "cancel_run") and state["inflight_invocations"]
+    (project / "first.finish").touch()
+    h.until(
+        lambda: client.inspect_run("default", instance, run)["status"] == "succeeded"
+    )
+
+
+def test_resume_handed_over_during_shutdown_is_not_stopped(holder, monkeypatch):
+    """Its call was still active when shutdown began, then returned `queued`."""
+    h, project, instance, hold = holder
+    client, workers = h.service.router_client, h.service.router_workers
+    run, resume = paused_before_review(h, project, instance)
+    hold()
+    returning, unrelated, execute = (
+        threading.Event(),
+        threading.Event(),
+        client.execute_request,
+    )
+
+    def slow_return(home, request, **kwargs):
+        result = execute(home, request, **kwargs)
+        if request["request_id"] == resume["request_id"]:
+            assert returning.wait(20)
+        return result
+
+    monkeypatch.setattr(client, "execute_request", slow_return)
+    local = {
+        "format": "millrace-os-local-request/v1",
+        "operation": "catalog",
+        "request_id": uuid4().hex,
+    }
+    workers.submit("default", local, operation=lambda: unrelated.wait(20))
+    call = workers.submit("default", resume)
+    h.until(lambda: (call.receipt or {}).get("status") == "queued")
+    workers.request_shutdown(cancel=True)
+    stopping = threading.Thread(target=h.service.stop)
+    stopping.start()
+    returning.set()
+    (project / "serve").touch()
+    h.until(lambda: (project / "reviewing").exists())
+    time.sleep(0.5)
+    state = client.inspect_run("default", instance, run)
+    assert not controls(state, "cancel_run") and state["inflight_invocations"]
+    unrelated.set()
+    stopping.join(10)
+    assert not stopping.is_alive()
+    (project / "reviewed").touch()
+    h.until(
+        lambda: client.inspect_run("default", instance, run)["status"] == "succeeded"
+    )
+
+
+@pytest.mark.parametrize("dies", [True, False], ids=["dead", "stalled"])
+def test_apply_pause_behind_a_lost_controller_ends(
+    foreign, workflow_files, monkeypatch, dies
+):
+    from millrace_os import workflow_drafts
+
+    h, project, instance, run, other = foreign
+    if not dies:
+        monkeypatch.setattr(workflow_drafts, "CONTROLLER_WAIT", 0.5)
+    client = h.service.router_client
+    version = client.inspect_run("default", instance, run)["state_version"]
+    body = opt_in_body(instance, run, version)
+    identity = draft(h, expanded(workflow_files(wait=True)))
+    endpoint = f"/api/v1/router/drafts/{identity}/apply"
+    freeze(h, instance, other)
+    assert h.http.post(endpoint, json=body).status_code == 202
+    h.until(lambda: controls(h.read(instance, run), "pause_run"))
+    if dies:
+        other.kill()
+        other.wait(20)
+        (project / "release").touch()
+    seen = finished_apply(h, endpoint, body)["continuation"]
+    [pause] = controls(h.read(instance, run), "pause_run")
+    if dies:
+        assert pause["status"] == "applied"
+        assert seen["reason"] == "publication_writer_unresolved"
+    else:
+        assert pause["status"] == "queued"
+        assert seen["reason"] == "publication_controller_busy"
+        other.send_signal(signal.SIGCONT)
+    assert publication(h, instance, body)["in_progress"]["pause_request"]
+    assert "repair" in seen["next_step"] or dies
+    stopping = threading.Thread(target=h.service.stop)
+    stopping.start()
+    stopping.join(10)
+    assert not stopping.is_alive()
+
+
 def test_slow_controller_is_not_mistaken_for_a_dead_one(foreign):
     h, project, instance, run, other = foreign
     client, workers = h.service.router_client, h.service.router_workers
     version = client.inspect_run("default", instance, run)["state_version"]
-    other.send_signal(signal.SIGSTOP)
+    freeze(h, instance, other)
     try:
         assert not client.queue_is_abandoned("default", instance, run)
         resume = h.request("resume_run", instance, run, version=version + 5)
@@ -1199,7 +1400,7 @@ def test_returned_queued_resumes_keep_no_threads(foreign):
     h, _, instance, run, other = foreign
     client, workers = h.service.router_client, h.service.router_workers
     version = client.inspect_run("default", instance, run)["state_version"]
-    other.send_signal(signal.SIGSTOP)
+    freeze(h, instance, other)
     try:
         for _ in range(4):
             request = h.request("resume_run", instance, run, version=version)

@@ -417,12 +417,22 @@ class WorkflowDrafts:
             # Repair is an explicit intent to complete this recorded operation.
             # A known queued receipt is observed rather than replayed.
             result = self.client.execute_request(home, request)
-        delay = FIRST_POLL
+        delay, deadline = FIRST_POLL, time.monotonic() + CONTROLLER_WAIT
         while True:
             if not _receipt_matches(result, request):
                 raise RouterUnavailable("publication_receipt_mismatch", 409)
             if result.get("status") != "queued":
                 return result
+            if self.client.queue_is_abandoned(
+                home, request["instance_id"], request["run_id"]
+            ):
+                # Its controller died. The same request enters again as the holder,
+                # and Core settles the queue in its recorded order.
+                result = self.client.execute_request(home, request)
+                continue
+            if time.monotonic() >= deadline:
+                # The marker keeps this exact request for a later repair.
+                raise RouterUnavailable("publication_controller_busy", 409)
             time.sleep(delay)
             delay = min(delay * 2, MAX_POLL)
             observed = self.client.receipt(
@@ -1156,7 +1166,7 @@ class WorkflowDrafts:
         # publication admission and keeps it until the exact receipt is settled.
         try:
             call = self.workers.submit(
-                record["home"], saved["accept"], bypass_guard=True
+                record["home"], saved["accept"], bypass_guard=True, take_run=True
             )
         except RouterUnavailable:
             # Refused before any owner existed: Core never saw this request.

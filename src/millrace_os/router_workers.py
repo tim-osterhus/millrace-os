@@ -108,8 +108,17 @@ class RouterWorkers:
             del self._calls[key]
 
     def submit(
-        self, home, request, *, operation=None, bypass_guard=False, owns_run=True
+        self,
+        home,
+        request,
+        *,
+        operation=None,
+        bypass_guard=False,
+        owns_run=True,
+        take_run=False,
     ):
+        """Admit one call. `take_run` moves the run's ownership from the call that
+        submits this one, so that only the new call answers for the run."""
         request = copy.deepcopy(request)
         digest = request_digest(request)
         request_id = request.get("request_id")
@@ -177,6 +186,10 @@ class RouterWorkers:
                 owns_run=owns_run,
             )
             self._calls[key] = call
+            if take_run:
+                for parent in self._calls.values():
+                    if parent.thread is threading.current_thread():
+                        parent.owns_run = False
             call.thread = threading.Thread(
                 target=self._run,
                 args=(call, operation),
@@ -205,10 +218,11 @@ class RouterWorkers:
         active call proves nothing alone: it may replay a request that another
         service settled, or be about to queue behind that service's controller.
         """
-        if (
+        if not call.instance_id or (
             call.request.get("format") != "millrace-router-request/v2"
-            or not call.instance_id
+            and not call.owns_run
         ):
+            # A local call that owns no run only observes. It never enters Core.
             return []
 
         def executes(run):
@@ -238,6 +252,20 @@ class RouterWorkers:
         return any(
             row.get("status") == "active" and is_own_child(row.get("pid"))
             for row in run.get("invocations", [])
+        )
+
+    @staticmethod
+    def _handed_over(call):
+        """Whether this continuation returned `queued` to another controller.
+
+        Core can apply it just before that return, so an active call gets a moment
+        to finish. One that stays active entered Core as the holder.
+        """
+        return (
+            call.request["operation"] in CONTINUES
+            and call.done.wait(MAX_POLL)
+            and isinstance(call.result, dict)
+            and call.result.get("status") == "queued"
         )
 
     def own_run(self):
@@ -668,7 +696,7 @@ class RouterWorkers:
                 active = [call for call in self._calls.values() if not call.joined]
                 tracked = list(self._closing_calls.values())
                 local = {
-                    (call.home, call.request["request_id"]): call.digest
+                    (call.home, call.request["request_id"]): call
                     for call in [*self._calls.values(), *tracked]
                 }
             unsettled = False
@@ -718,9 +746,22 @@ class RouterWorkers:
                 own_stop = continued = -1
                 own_continuation = True
                 states = {}
+                here = (
+                    home,
+                    instance_id,
+                    run_id,
+                ) in hosted or self._executes_here(run)
                 for position, row in enumerate(run.get("controls", [])):
                     request_id = row["request_id"]
-                    own = row.get("request_digest") == local.get((home, request_id), "")
+                    call = local.get((home, request_id))
+                    own = call is not None and (
+                        row.get("request_digest") == call.digest
+                        and (
+                            here
+                            or row["status"] != "applied"
+                            or not self._handed_over(call)
+                        )
+                    )
                     if own:
                         states[request_id] = row["status"]
                     if row["status"] == "queued":
@@ -742,8 +783,8 @@ class RouterWorkers:
                     # process, a signal here must not stop that work.
                     continue
                 # A continuation makes the run this service's work only once Core
-                # applies it. Refused, it may name a foreign run. Returned while
-                # queued, it is left to the controller that took it.
+                # applies it. Refused, it may name a foreign run. One that
+                # returned while queued is left to the controller that took it.
                 claims = set()
                 for call in owned.get((home, instance_id, run_id), []):
                     other = call.request["operation"] not in CONTINUES
