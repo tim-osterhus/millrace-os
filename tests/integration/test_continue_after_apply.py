@@ -627,3 +627,126 @@ def test_refused_preflight_has_no_markers_to_report(router_harness, workflow_fil
     assert (seen["status"], seen["reason"]) == ("blocked", "edit_mode_ineligible")
     assert seen["reason"] == applied["reason"]
     assert h.read(instance, run) == before
+
+
+@pytest.fixture
+def hosted(router_harness, workflow_files, monkeypatch):
+    """A pause of a finished run holds the controller that executes a later run."""
+    from millrace.router.controller import Controller
+
+    h = router_harness
+    h.service.router_workers.observation_timeout = 2
+    workflow, project = h.flow(wait=True)
+    instance = h.create(workflow, project)
+    (project / "release").touch()
+    old = h.start_run(instance, mode="live")["run_id"]
+    h.settled(instance, old, "succeeded")
+    (project / "release").unlink()
+    (project / "started").unlink()
+    entered, serve = threading.Event(), threading.Event()
+    begin = Controller.release_terminal_hold
+    pause = h.request("pause_run", instance, old)
+
+    def hold(controller):
+        if threading.current_thread().name.endswith(pause["request_id"]):
+            entered.set()
+            assert serve.wait(20)
+        return begin(controller)
+
+    monkeypatch.setattr(Controller, "release_terminal_hold", hold)
+
+    def behind_pause(send):
+        """Queue one control behind the pause, which then executes its run."""
+        h.service.router_workers.submit("default", pause, bypass_guard=True)
+        assert entered.wait(5)
+        try:
+            return send()
+        finally:
+            serve.set()
+
+    def start():
+        version = h.read(instance)["state_version"]
+        request = h.request(
+            "start_run", instance, version=version, payload={"edit_mode": "live"}
+        )
+        behind_pause(lambda: h.send(request, wait=False))
+        run = h.send(request)["run_id"]
+        h.until(lambda: (project / "started").exists())
+        return run, "release"
+
+    def accept():
+        run = h.start_run(instance, mode="live")["run_id"]
+        h.until(lambda: (project / "started").exists())
+        client = h.service.router_client
+        execute = client.execute_request
+
+        def queued(home, request, **kwargs):
+            if request["operation"] != "accept_revision":
+                return execute(home, request, **kwargs)
+            return behind_pause(lambda: execute(home, request, **kwargs))
+
+        monkeypatch.setattr(client, "execute_request", queued)
+        body = opt_in_body(instance, run, h.read(instance, run)["state_version"])
+        identity = draft(h, held(workflow_files(wait=True), "first"))
+        endpoint = f"/api/v1/router/drafts/{identity}/apply"
+        assert h.http.post(endpoint, json=body).status_code == 202
+        h.until(lambda: h.read(instance, run)["run_gate"])
+        (project / "release").touch()
+        h.until(lambda: (project / "first.runs").exists())
+        return run, "first.finish"
+
+    try:
+        yield h, project, instance, pause, {"start": start, "accept": accept}
+    finally:
+        serve.set()
+        for name in ("release", "first.finish"):
+            (project / name).touch()
+
+
+def holding(h, pause):
+    """The pause itself is settled, and its call still executes the later run."""
+    rows = h.service.router_workers.snapshot()
+    [row] = [r for r in rows if r["observation"]["request_id"] == pause["request_id"]]
+    receipt = row["observation"]["core_receipt"] or {}
+    return row["joined"] is False and receipt.get("status") in {"applied", "refused"}
+
+
+@pytest.mark.parametrize("control", ["start", "accept"])
+def test_cancel_reaches_a_run_hosted_by_an_earlier_pause(hosted, control):
+    h, project, instance, pause, begin = hosted
+    run, finish = begin[control]()
+    h.until(lambda: holding(h, pause))
+    receipt = h.send(h.request("cancel_run", instance, run))
+    assert receipt["status"] == "applied", receipt
+    (project / finish).touch()
+    h.settled(instance, run, "cancelled")
+
+
+@pytest.mark.parametrize("cancel", [False, True], ids=["pause", "cancel"])
+@pytest.mark.parametrize("control", ["start", "accept"])
+def test_shutdown_stops_a_run_hosted_by_an_earlier_pause(hosted, control, cancel):
+    h, project, instance, pause, begin = hosted
+    run, finish = begin[control]()
+    h.until(lambda: holding(h, pause))
+    before = h.read(instance, run)
+    h.service.router_workers.request_shutdown(cancel=cancel)
+    stopping = threading.Thread(target=h.service.stop)
+    stopping.start()
+    client = h.service.router_client
+    operation = "cancel_run" if cancel else "pause_run"
+    seen = len(controls(before, operation))
+
+    def stopped():
+        state = client.inspect_run("default", instance, run)
+        found = controls(state, operation)
+        return found[-1] if len(found) > seen else None
+
+    try:
+        assert h.until(stopped)["status"] in {"applied", "queued"}
+    finally:
+        (project / finish).touch()
+    stopping.join(20)
+    assert not stopping.is_alive()
+    state = client.inspect_run("default", instance, run)
+    assert state["status"] == ("cancelled" if cancel else "paused")
+    assert state["quiescent"] and not state["inflight_invocations"]

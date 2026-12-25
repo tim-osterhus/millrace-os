@@ -347,6 +347,11 @@ def test_publication_status_reports_exact_markers_without_side_effects(
     body = status().json()
     assert body["contract"] == "millrace-os-router-publication/v1"
     assert (body["in_progress"], body["completed"]) == (visible(progress), None)
+    # The released v1 schema is closed: without the opt-in there is no new field.
+    assert set(body) == {
+        "contract", "home", "instance_id", "request_id",
+        "in_progress", "completed", "observed_at",
+    }
     # The legal window while both markers exist: shared fields agree.
     completed = plant(tmp_path, "completed.json", marker(status="paused_pending"))
     both = status().json()

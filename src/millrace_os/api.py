@@ -1055,10 +1055,12 @@ def configure_router_api(app, service, local):
             home=home, data=data, observed_at=datetime.now(UTC).isoformat()
         )
 
-    def bounded(model, *, status_code=200, media_type="application/json"):
+    def bounded(
+        model, *, status_code=200, media_type="application/json", exclude=None
+    ):
         # Starlette renders the API encoding (compact UTF-8) measured here.
         response = JSONResponse(
-            model.model_dump(by_alias=True),
+            model.model_dump(by_alias=True, exclude=exclude),
             status_code=status_code,
             media_type=media_type,
         )
@@ -1406,7 +1408,10 @@ def configure_router_api(app, service, local):
             query.request_id,
         )
         return bounded(
-            RouterPublication(observed_at=datetime.now(UTC).isoformat(), **result)
+            RouterPublication(observed_at=datetime.now(UTC).isoformat(), **result),
+            # The released v1 schema is closed. Its clients cannot opt in, so an
+            # Apply without the option keeps exactly the fields they know.
+            exclude={"continuation"} if result["continuation"] is None else None,
         )
 
     @app.get("/api/v1/router/drafts/{draft_id}/manifest", response_model=DraftManifest)

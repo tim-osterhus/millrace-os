@@ -143,8 +143,13 @@ class RouterWorkers:
                 raise RouterUnavailable("router_closing", 503)
             active = [c for c in self._calls.values() if not c.joined]
             groups = {c.group for c in active}
+            # A settled stop that is still active hosts Core's controller, perhaps
+            # for another run. It must not keep a later stop from reaching Core.
             if (group not in groups and len(groups) >= self.capacity) or any(
-                c.group == group and c.slot == slot for c in active
+                c.group == group
+                and c.slot == slot
+                and not (slot == "stop" and self._settled(c))
+                for c in active
             ):
                 raise RouterUnavailable("router_busy", 429)
             release = None
@@ -182,6 +187,31 @@ class RouterWorkers:
             call.thread.start()
             call.watcher.start()
             return call
+
+    @staticmethod
+    def _settled(call):
+        return (call.receipt or {}).get("status") in {"applied", "refused"}
+
+    def _hosted_runs(self, call):
+        """Runs that this active call executes for Core besides its own request.
+
+        The call that holds Core's controller also serves controls queued by other
+        calls, so it can execute a run that none of the tracked calls names.
+        """
+        if (
+            call.request.get("format") != "millrace-router-request/v2"
+            or not call.instance_id
+            or not self._settled(call)
+        ):
+            return []
+        runs = self.client.inspect_instance(call.home, call.instance_id)["runs"]
+        if call.done.is_set():
+            return []  # it had already released the controller
+        return [
+            (call.home, call.instance_id, run["id"])
+            for run in runs
+            if run["status"] in {"ready", "running"}
+        ]
 
     def own_run(self):
         """Claim the current call's run before its first effect.
@@ -228,6 +258,10 @@ class RouterWorkers:
             call.started = True
 
             def started(receipt):
+                # A holding call also reports starts that other calls queued. Its
+                # own target must stay, or its receipt could never be found.
+                if call.request["operation"] != "start_run" or call.run_id is not None:
+                    return
                 with self._lock:
                     call.instance_id = receipt.get("instance_id") or call.instance_id
                     call.run_id = receipt.get("run_id") or call.run_id
@@ -466,10 +500,7 @@ class RouterWorkers:
 
     def wait_receipt(self, call):
         """Wait for a settled Core receipt or physical return, never for the run."""
-        while not call.done.is_set() and (call.receipt or {}).get("status") not in {
-            "applied",
-            "refused",
-        }:
+        while not call.done.is_set() and not self._settled(call):
             call.done.wait(0.01)
 
     def wait_observation(self, call):
@@ -518,6 +549,7 @@ class RouterWorkers:
     def drain(self):
         """Resolve queued starts, stop their runs, and seal final ingress atomically."""
         requested = {}
+        hosted = {}  # insertion-ordered runs that only a holding call executes
         read_failures = set()
 
         def read_unsettled(exc, target):
@@ -544,21 +576,25 @@ class RouterWorkers:
                 tracked = list(self._closing_calls.values())
             unsettled = False
             checked_targets = set()
-            for call in tracked:
-                if (
-                    call.slot == "stop"
-                    or not call.owns_run
-                    or not call.instance_id
-                    or not call.run_id
-                ):
-                    continue
+            for call in active:
+                try:
+                    hosted.update(dict.fromkeys(self._hosted_runs(call)))
+                except Exception as exc:
+                    unsettled |= read_unsettled(exc, (call.home, call.instance_id))
+            owned = [
+                (call.home, call.instance_id, call.run_id)
+                for call in tracked
+                if call.slot != "stop"
+                and call.owns_run
+                and call.instance_id
+                and call.run_id
+            ]
+            for home, instance_id, run_id in dict.fromkeys([*owned, *hosted]):
                 op = "cancel_run" if self._cancel.is_set() else "pause_run"
-                target = (call.home, call.instance_id, call.run_id, op)
+                target = (home, instance_id, run_id, op)
                 checked_targets.add(target)
                 try:
-                    run = self.client.inspect_run(
-                        call.home, call.instance_id, call.run_id
-                    )
+                    run = self.client.inspect_run(home, instance_id, run_id)
                 except Exception as exc:
                     unsettled |= read_unsettled(exc, target)
                     continue
@@ -571,15 +607,15 @@ class RouterWorkers:
                     request = {
                         "format": "millrace-router-request/v2",
                         "operation": op,
-                        "instance_id": call.instance_id,
-                        "run_id": call.run_id,
+                        "instance_id": instance_id,
+                        "run_id": run_id,
                         "plane_id": None,
                         "request_id": uuid.uuid4().hex,
                         "expected_state_version": None,
                         "payload": {},
                     }
                     try:
-                        stop = self.submit(call.home, request, bypass_guard=True)
+                        stop = self.submit(home, request, bypass_guard=True)
                         requested[target] = stop
                     except RouterUnavailable as exc:
                         if exc.code != "router_busy":
@@ -592,10 +628,10 @@ class RouterWorkers:
                     # actual receipt; a later cancel can still enter that slot.
                     try:
                         observed = self.client.receipt(
-                            call.home,
+                            home,
                             stop.request["request_id"],
-                            instance_id=call.instance_id,
-                            run_id=call.run_id,
+                            instance_id=instance_id,
+                            run_id=run_id,
                         )
                     except Exception as exc:
                         unsettled |= read_unsettled(exc, target)

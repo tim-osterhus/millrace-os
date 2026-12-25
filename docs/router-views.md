@@ -278,7 +278,7 @@ without the publication lock.
   older request becomes unknown in this way.
 - **Opted-in Apply:** an Apply with `continue_after_apply` also saves its own
   evidence, so it stays known. `continuation` holds its fresh observation, as in
-  the Apply result, and is null for every other Apply. A marker that does not
+  the Apply result. The field is absent for every other Apply. A marker that does not
   exist stays null, for example both after a refusal before staging. Once a later
   Apply replaces `completed.json`, `completed` comes from the saved evidence.
 - **One moment:** if the Apply advances during the read, OS reads again, so the
