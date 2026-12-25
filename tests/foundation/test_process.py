@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import subprocess
 import sys
 from dataclasses import replace
 
@@ -78,3 +79,30 @@ def test_unsupported_platform_fails_closed(monkeypatch):
     monkeypatch.setattr(process.sys, "platform", "unsupported")
     with pytest.raises(process.ProcessIdentityError, match="unsupported"):
         process.ProcessIdentity.current()
+
+
+def test_only_a_live_direct_child_is_this_process_own() -> None:
+    script = (
+        "import subprocess, sys\n"
+        "child = subprocess.Popen([sys.executable, '-c', 'input()'], "
+        "stdin=subprocess.PIPE)\n"
+        "print(child.pid, flush=True)\n"
+        "input()\n"
+        "child.communicate()\n"
+    )
+    child = subprocess.Popen(
+        [sys.executable, "-c", script],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert child.stdout is not None
+        grandchild = int(child.stdout.readline())
+        assert process.is_own_child(child.pid)
+        assert not process.is_own_child(grandchild)
+    finally:
+        child.communicate("\n", timeout=10)
+    assert not process.is_own_child(child.pid)
+    for unknown in (os.getpid(), os.getppid(), 0, -1, None, True, "1"):
+        assert not process.is_own_child(unknown)

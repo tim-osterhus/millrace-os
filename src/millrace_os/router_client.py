@@ -173,7 +173,8 @@ class RouterClient:
 
         `bounded=True` is the strict view lookup: one indexed Core receipt read
         under the inspection budget, with typed refusals and no legacy fallback.
-        The default lifecycle path never touches the bounded reader.
+        The default lifecycle path uses the bounded reader only for a run that
+        Core does not know, because no full projection lists that refusal.
         """
         if bounded:
             if instance_id is None:
@@ -194,15 +195,34 @@ class RouterClient:
         # the newly generated run ID. Its row remains in instance controls.
         # Each projection replays its whole history, so read the second only if needed.
         for target in (run_id, None) if run_id is not None else (None,):
-            data = (
-                self.inspect_instance(home, instance_id)
-                if target is None
-                else self.inspect_run(home, instance_id, target)
-            )
+            try:
+                data = (
+                    self.inspect_instance(home, instance_id)
+                    if target is None
+                    else self.inspect_run(home, instance_id, target)
+                )
+            except RouterUnavailable as exc:
+                if exc.code != "core_unknown_run":
+                    raise
+                return self._unknown_run_receipt(
+                    home, request_id, instance_id, run_id, exc
+                )
             for receipt in data.get("controls", []):
                 if receipt.get("request_id") == request_id:
                     return copy.deepcopy(receipt)
         return None
+
+    def _unknown_run_receipt(self, home, request_id, instance_id, run_id, unknown):
+        """Core refuses a control for an unknown run under its instance only."""
+        try:
+            receipt = self.receipt(
+                home, request_id, instance_id=instance_id, bounded=True
+            )
+        except RouterUnavailable:
+            raise unknown from None
+        if receipt is None or receipt.get("run_id") != run_id:
+            raise unknown
+        return receipt
 
     def _inspection(self):
         """The Plus facade, only when it forwards Core's bounded inspection."""

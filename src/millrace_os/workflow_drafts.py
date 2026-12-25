@@ -1044,6 +1044,30 @@ class WorkflowDrafts:
             raise ValueError
 
     def _publication_records(self, home, instance_id, request_id):
+        """Read both markers; refuse a disagreement only when it is stable.
+
+        They are separate reads, so an advancing Apply can complete between them.
+        Its earlier progress then disagrees with the newer completed record.
+        """
+        conflict = None
+        while True:
+            found = self._read_markers(home, instance_id, request_id)
+            progress, completed = found
+            if not (
+                progress
+                and completed
+                and any(
+                    key not in completed or completed[key] != value
+                    for key, value in progress.items()
+                )
+            ):
+                return found
+            if found == conflict:
+                raise RouterUnavailable("publication_evidence_invalid", 409)
+            conflict = found
+            time.sleep(FIRST_POLL)
+
+    def _read_markers(self, home, instance_id, request_id):
         folder = self._publication(home, instance_id)
         found = {}
         for name in ("in-progress.json", "completed.json"):
@@ -1063,19 +1087,7 @@ class WorkflowDrafts:
                 raise RouterUnavailable("publication_evidence_invalid", 409) from exc
             if record["request_id"] == request_id:
                 found[name] = record
-        progress = found.get("in-progress.json")
-        completed = found.get("completed.json")
-        if (
-            progress
-            and completed
-            and any(
-                key not in completed or completed[key] != value
-                for key, value in progress.items()
-            )
-        ):
-            raise RouterUnavailable("publication_evidence_invalid", 409)
-
-        return progress, completed
+        return found.get("in-progress.json"), found.get("completed.json")
 
     @staticmethod
     def _writers_known(run):
@@ -1151,7 +1163,7 @@ class WorkflowDrafts:
             saved.update(accept=None, reason="accept_not_dispatched")
             self._save_apply(saved)
             return None
-        self.workers.wait_receipt(call)
+        self.workers.wait_receipt(call, queued_timeout=CONTROLLER_WAIT)
         return call
 
     def _accept_blocker(self, record, before, run):

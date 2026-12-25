@@ -54,7 +54,7 @@ class _BSDInfo(ctypes.Structure):
     ]
 
 
-def _birth(pid: int) -> str:
+def _bsd_info(pid: int) -> _BSDInfo:
     library = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
     function = library.proc_pidinfo
     function.argtypes = [
@@ -73,9 +73,30 @@ def _birth(pid: int) -> str:
         raise ProcessIdentityError(f"native identity unavailable for process {pid}")
     if info.prefix[3] != pid or not info.seconds:
         raise ProcessIdentityError("native process identity is malformed")
+    return info
+
+
+def _birth(pid: int) -> str:
+    info = _bsd_info(pid)
     if info.prefix[1] == 5:  # SZOMB: exited, waiting for its parent to reap.
         raise ProcessNotFoundError(f"process {pid} has exited")
     return f"{info.seconds}:{info.microseconds:06d}"
+
+
+def is_own_child(pid: object) -> bool:
+    """Whether this process started the live process `pid`; unknown is False."""
+    if type(pid) is not int or pid <= 0:
+        return False
+    try:
+        if sys.platform == "darwin":
+            parent = int(_bsd_info(pid).prefix[4])
+        else:
+            # The name field may hold spaces or parentheses; state and ppid follow it.
+            stat = Path(f"/proc/{pid}/stat").read_bytes()
+            parent = int(stat[stat.rindex(b")") + 1 :].split()[1])
+    except (OSError, ValueError, IndexError, ProcessIdentityError):
+        return False
+    return parent == os.getpid()
 
 
 def _ps_identity(pid: int) -> tuple[int, int, int, str, str, str]:

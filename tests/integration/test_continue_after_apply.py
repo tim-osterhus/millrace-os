@@ -1,6 +1,8 @@
 """Ownership, admission and status of execution continued by an opted-in Apply."""
 
 import json
+import subprocess
+import sys
 import threading
 import time
 from uuid import uuid4
@@ -629,9 +631,9 @@ def test_refused_preflight_has_no_markers_to_report(router_harness, workflow_fil
     assert h.read(instance, run) == before
 
 
-@pytest.fixture
-def hosted(router_harness, workflow_files, monkeypatch):
-    """A pause of a finished run holds the controller that executes a later run."""
+@pytest.fixture(params=["finished"])
+def hosted(router_harness, workflow_files, monkeypatch, request):
+    """A pause of a finished or unknown run holds the controller of a later run."""
     from millrace.router.controller import Controller
 
     h = router_harness
@@ -645,7 +647,8 @@ def hosted(router_harness, workflow_files, monkeypatch):
     (project / "started").unlink()
     entered, serve = threading.Event(), threading.Event()
     begin = Controller.release_terminal_hold
-    pause = h.request("pause_run", instance, old)
+    target = old if request.param == "finished" else uuid4().hex
+    pause = h.request("pause_run", instance, target)
 
     def hold(controller):
         if threading.current_thread().name.endswith(pause["request_id"]):
@@ -662,7 +665,10 @@ def hosted(router_harness, workflow_files, monkeypatch):
         try:
             return send()
         finally:
-            serve.set()
+            if "accept_held" not in begin_with:
+                serve.set()
+
+    begin_with = {"serve": serve}
 
     def start():
         version = h.read(instance)["state_version"]
@@ -692,11 +698,15 @@ def hosted(router_harness, workflow_files, monkeypatch):
         assert h.http.post(endpoint, json=body).status_code == 202
         h.until(lambda: h.read(instance, run)["run_gate"])
         (project / "release").touch()
+        if "accept_held" in begin_with:
+            h.until(lambda: accepts(h.read(instance, run)))
+            return run, endpoint, body
         h.until(lambda: (project / "first.runs").exists())
         return run, "first.finish"
 
+    begin_with.update(start=start, accept=accept)
     try:
-        yield h, project, instance, pause, {"start": start, "accept": accept}
+        yield h, project, instance, pause, begin_with
     finally:
         serve.set()
         for name in ("release", "first.finish"):
@@ -711,6 +721,7 @@ def holding(h, pause):
     return row["joined"] is False and receipt.get("status") in {"applied", "refused"}
 
 
+@pytest.mark.parametrize("hosted", ["finished", "unknown"], indirect=True)
 @pytest.mark.parametrize("control", ["start", "accept"])
 def test_cancel_reaches_a_run_hosted_by_an_earlier_pause(hosted, control):
     h, project, instance, pause, begin = hosted
@@ -723,6 +734,7 @@ def test_cancel_reaches_a_run_hosted_by_an_earlier_pause(hosted, control):
 
 
 @pytest.mark.parametrize("cancel", [False, True], ids=["pause", "cancel"])
+@pytest.mark.parametrize("hosted", ["finished", "unknown"], indirect=True)
 @pytest.mark.parametrize("control", ["start", "accept"])
 def test_shutdown_stops_a_run_hosted_by_an_earlier_pause(hosted, control, cancel):
     h, project, instance, pause, begin = hosted
@@ -750,3 +762,159 @@ def test_shutdown_stops_a_run_hosted_by_an_earlier_pause(hosted, control, cancel
     state = client.inspect_run("default", instance, run)
     assert state["status"] == ("cancelled" if cancel else "paused")
     assert state["quiescent"] and not state["inflight_invocations"]
+
+
+START = """
+import json, pathlib, sys
+from millrace_plus.router.control import execute_request
+
+home, request = pathlib.Path(sys.argv[1]), json.loads(sys.argv[2])
+execute_request(request, state_home=home)
+"""
+
+
+@pytest.mark.parametrize("operation", ["pause_run", "cancel_run"])
+def test_replayed_stop_never_claims_another_services_run(
+    router_harness, monkeypatch, operation
+):
+    """Core settled this stop long ago; another process executes the current run."""
+    h = router_harness
+    workflow, project = h.flow(wait=True)
+    instance = h.create(workflow, project)
+    (project / "release").touch()
+    old = h.start_run(instance)["run_id"]
+    h.settled(instance, old, "succeeded")
+    for name in ("release", "started"):
+        (project / name).unlink()
+    stop = h.request(operation, instance, old)
+    assert h.send(stop)["status"] == "applied"
+    h.stop()
+    h.start()  # a new service lifetime has no record of that call
+    begin = h.request(
+        "start_run",
+        instance,
+        version=h.read(instance)["state_version"],
+        payload={"edit_mode": "locked"},
+    )
+    other = subprocess.Popen(
+        [sys.executable, "-c", START, str(h.home), json.dumps(begin)]
+    )
+    client, workers = h.service.router_client, h.service.router_workers
+    entering, execute = threading.Event(), client.execute_request
+
+    def slow_entry(home, request, **kwargs):
+        if request["request_id"] == stop["request_id"]:
+            entering.wait(20)
+        return execute(home, request, **kwargs)
+
+    monkeypatch.setattr(client, "execute_request", slow_entry)
+    stopping = threading.Thread(target=h.service.stop)
+    try:
+        h.until(lambda: (project / "started").exists())
+        [run] = [
+            row["id"] for row in h.read(instance)["runs"] if row["status"] == "running"
+        ]
+        before = client.inspect_run("default", instance, run)
+        workers.submit("default", stop, bypass_guard=True)
+        h.until(lambda: holding(h, stop))
+        workers.request_shutdown(cancel=True)
+        stopping.start()
+        time.sleep(0.5)
+        assert (
+            client.inspect_run("default", instance, run)["controls"]
+            == (before["controls"])
+        )
+        entering.set()
+        stopping.join(10)
+        assert not stopping.is_alive()
+    finally:
+        entering.set()
+        (project / "release").touch()
+        assert other.wait(20) == 0
+    final = client.inspect_run("default", instance, run)
+    assert final["status"] == "succeeded"
+    assert final["controls"] == before["controls"]
+
+
+def test_apply_keeps_admission_until_a_queued_accept_settles(hosted):
+    """Another controller took the accept, so the accepting call returned early."""
+    from millrace_os.router_client import RouterUnavailable
+
+    h, project, instance, _, begin = hosted
+    begin["accept_held"] = True
+    run, endpoint, body = begin["accept"]()
+    assert [r["status"] for r in accepts(h.read(instance, run))] == ["queued"]
+    time.sleep(0.5)
+    with pytest.raises(RouterUnavailable, match="publication_busy"):
+        h.service.workflow_drafts.acquire("default", instance)
+    begin["serve"].set()
+    seen = finished_apply(h, endpoint, body)["continuation"]
+    assert seen["accept_receipt"]["status"] == "applied", seen
+    assert seen["status"] in {"accepted", "progress_observed"}
+    h.service.workflow_drafts.acquire("default", instance)()
+    (project / "first.finish").touch()
+    h.settled(instance, run, "succeeded")
+
+
+def test_wait_for_an_abandoned_accept_is_bounded(hosted, monkeypatch):
+    from millrace_os import workflow_drafts
+
+    monkeypatch.setattr(workflow_drafts, "CONTROLLER_WAIT", 0.5)
+    h, project, instance, _, begin = hosted
+    begin["accept_held"] = True
+    run, endpoint, body = begin["accept"]()
+    seen = finished_apply(h, endpoint, body)["continuation"]
+    assert (seen["status"], seen["reason"]) == (
+        "uncertain",
+        "accept_receipt_unavailable",
+    )
+    assert seen["accept_receipt"]["status"] == "queued"
+    h.service.workflow_drafts.acquire("default", instance)()
+    begin["serve"].set()
+    (project / "first.finish").touch()
+    h.settled(instance, run, "succeeded")
+    # Observing again reports what the other controller settled in the meantime.
+    status = publication(h, instance, body)["continuation"]
+    assert status["accept_receipt"]["status"] == "applied"
+
+
+@pytest.mark.parametrize("advances", [True, False], ids=["completing", "stable"])
+def test_marker_disagreement_is_refused_only_when_stable(
+    router_harness, workflow_files, monkeypatch, advances
+):
+    h = router_harness
+    workflow, project = h.flow(pause=True)
+    instance = h.create(workflow, project)
+    run = h.start_run(instance, mode="live")["run_id"]
+    before = h.settled(instance, run, "paused")
+    body = opt_in_body(instance, run, before["state_version"])
+    body.pop("continue_after_apply")
+    identity = draft(h, expanded(workflow_files(pause=True)))
+    finished_apply(h, f"/api/v1/router/drafts/{identity}/apply", body)
+    drafts = h.service.workflow_drafts
+    folder = drafts._publication("default", instance)
+    completed = json.loads((folder / "completed.json").read_text())
+    earlier = {k: v for k, v in completed.items() if k != "status"}
+    marker = folder / "in-progress.json"
+    marker.write_text(json.dumps({**earlier, "receipts": earlier["receipts"][:1]}))
+    marker.chmod(0o600)
+    check = drafts._marker
+
+    def advance(record, *args):
+        check(record, *args)
+        if advances and "status" not in record:
+            marker.unlink()  # the Apply completes between the two marker reads
+
+    monkeypatch.setattr(drafts, "_marker", advance)
+    response = h.http.get(
+        f"/api/v1/router/publications/{instance}",
+        params={"home": "default", "request_id": body["request_id"]},
+    )
+    if advances:
+        assert response.status_code == 200, response.text
+        assert response.json()["in_progress"] is None
+        assert response.json()["completed"]["status"] == "paused_pending"
+    else:
+        assert response.status_code == 409, response.text
+        assert "publication_evidence_invalid" in response.text
+    marker.unlink(missing_ok=True)

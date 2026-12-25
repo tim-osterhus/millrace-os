@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
 from .contracts import Error, RouterCallObservation, RouterCallObservationV2
+from .process import is_own_child
 from .router_client import FIRST_POLL, MAX_POLL, RouterUnavailable, request_digest
 
 __all__ = ["RouterWorkers"]
@@ -58,6 +59,8 @@ class OwnedCall:
     run_id: str | None = None
     # Shutdown stops the runs of calls that own work, never of pure observers.
     owns_run: bool = True
+    # Core reported a start to this call, which only the controller holder sees.
+    holds_controller: bool = False
 
 
 class RouterWorkers:
@@ -196,22 +199,35 @@ class RouterWorkers:
         """Runs that this active call executes for Core besides its own request.
 
         The call that holds Core's controller also serves controls queued by other
-        calls, so it can execute a run that none of the tracked calls names.
+        calls, so it can execute a run that none of the tracked calls names. An
+        active call proves nothing alone: it may replay a request that another
+        service settled, or be about to queue behind that service's controller.
         """
         if (
             call.request.get("format") != "millrace-router-request/v2"
             or not call.instance_id
-            or not self._settled(call)
         ):
             return []
-        runs = self.client.inspect_instance(call.home, call.instance_id)["runs"]
-        if call.done.is_set():
-            return []  # it had already released the controller
-        return [
-            (call.home, call.instance_id, run["id"])
-            for run in runs
+        runs = [
+            run["id"]
+            for run in self.client.inspect_instance(call.home, call.instance_id)["runs"]
             if run["status"] in {"ready", "running"}
         ]
+        if not call.holds_controller:
+            # Core's holder is the parent process of every command it executes.
+            runs = [
+                run_id
+                for run_id in runs
+                if any(
+                    row.get("status") == "active" and is_own_child(row.get("pid"))
+                    for row in self.client.inspect_run(
+                        call.home, call.instance_id, run_id
+                    )["invocations"]
+                )
+            ]
+        if call.done.is_set():
+            return []  # it had already released the controller
+        return [(call.home, call.instance_id, run_id) for run_id in runs]
 
     def own_run(self):
         """Claim the current call's run before its first effect.
@@ -258,6 +274,7 @@ class RouterWorkers:
             call.started = True
 
             def started(receipt):
+                call.holds_controller = True
                 # A holding call also reports starts that other calls queued. Its
                 # own target must stay, or its receipt could never be found.
                 if call.request["operation"] != "start_run" or call.run_id is not None:
@@ -498,10 +515,32 @@ class RouterWorkers:
                 "result": copy.deepcopy(result),
             }
 
-    def wait_receipt(self, call):
-        """Wait for a settled Core receipt or physical return, never for the run."""
+    def wait_receipt(self, call, *, queued_timeout):
+        """Wait for a settled Core receipt or a failed call, never for the run.
+
+        A call that returned `queued` left its request to another controller. That
+        receipt is read again until it settles or `queued_timeout` seconds pass,
+        because a killed controller settles nothing until a later one enters.
+        """
         while not call.done.is_set() and not self._settled(call):
             call.done.wait(0.01)
+        delay, deadline = FIRST_POLL, time.monotonic() + queued_timeout
+        while (call.receipt or {}).get("status") == "queued":
+            if time.monotonic() >= deadline:
+                return
+            time.sleep(delay)
+            delay = min(delay * 2, MAX_POLL)
+            try:
+                receipt = self.client.receipt(
+                    call.home,
+                    call.request["request_id"],
+                    instance_id=call.instance_id,
+                    run_id=call.run_id,
+                )
+            except RouterUnavailable:
+                continue
+            if receipt is not None:
+                self._accept_receipt(call, receipt)
 
     def wait_observation(self, call):
         call.done.wait(self.observation_timeout)
