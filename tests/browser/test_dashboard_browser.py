@@ -118,10 +118,9 @@ def test_nonce_journey_from_inventory_to_graph_inspector_and_history(
 ):
     service, instance, run = real_run(live, review_gate)
     nonce = service.nonce()
-    context_reads.claimed = True
-    with page.expect_request("**/api/v1/demo/context") as context_read:
-        with page.expect_response("**/api/v1/demo/context") as context_reply:
-            page.goto(service.url(nonce=nonce))
+    with page.expect_response("**/api/v1/demo/context") as context_reply:
+        page.goto(service.url(nonce=nonce))
+    assert context_reply.value.status == 404
     expect(heading(page, "State homes")).to_be_visible()
     first = fetches(page)[0]
     assert first["url"].endswith("/api/v1/auth/exchange") and first["hash"] == ""
@@ -216,6 +215,8 @@ def test_nonce_journey_from_inventory_to_graph_inspector_and_history(
     page.set_viewport_size({"width": 1440, "height": 900})
     expect(heading(page, "Run")).to_be_visible()
     assert f"instance={instance}" in page.url and f"run={run}" in page.url
+    # The client's own semantic guard for its typed 404 context.
+    expect(page.get_by_text("ordinary service", exact=True)).to_be_visible()
 
     # The run opens on Overview: status first, with no graph read yet.
     status = page.get_by_role("region", name="Status")
@@ -269,8 +270,7 @@ def test_nonce_journey_from_inventory_to_graph_inspector_and_history(
     expect(page.get_by_role("region", name="Status")).to_contain_text(run)
     expect(named).to_have_text(project)  # same instance: Back and Forward keep it
     assert csp_violations(page) == []
-    # Correlate the stock reader's EOF and semantic guard with this exact read.
-    context_reads.settle(context_read.value, context_reply.value)
+    context_reads.assert_paired()
     assert page_errors == []
 
 
@@ -1567,11 +1567,19 @@ class Held(list):
     def release(self, index, *, consumed=False):
         route = self[index]
         self.released.add(index)
+        probe = {"url": route.request.url, "method": route.request.method}
+        read = f"(probe) => ({PROBED})(probe).filter((item) => item.consumed).length"
+        before = self.page.evaluate(read, probe)
         with self.page.expect_response(
             lambda response: response.request == route.request
-        ) as reply:
+        ):
             route.continue_()
-        reply.value.finished()
+        # Every identical request is still held here, so one more completed body
+        # read is this reply's. Chromium does not always report the transport's
+        # own end, and waiting for that (`Response.finished`) has no deadline.
+        self.page.wait_for_function(
+            f"([probe, before]) => ({read})(probe) > before", arg=[probe, before]
+        )
         if consumed:
             # Network completion is not application consumption: wait for the
             # application's body reader of exactly this request to reach its end.

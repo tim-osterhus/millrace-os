@@ -1,8 +1,8 @@
 """Real bundled-browser lane for the stock client (Python Playwright 1.63.0).
 
 The lane needs the optional `browser` extra and its matching Chromium build
-(revision 1243). Without the extra it is skipped with that reason; acceptance
-runs require zero skips. `MILLRACE_OS_BROWSER_EXECUTABLE` may name the exact
+(revision 1243). Without the extra it is skipped with that reason. The CI
+`browser` job refuses any skip. `MILLRACE_OS_BROWSER_EXECUTABLE` may name the exact
 verified browser binary, and `MILLRACE_OS_BROWSER_EVIDENCE` a directory for
 screenshots and violation logs. No test here calls a native provider: real
 runs use the Core command adapter only.
@@ -43,18 +43,39 @@ document.addEventListener("securitypolicyviolation", (event) => {
 window.__fetches = [];
 const originalFetch = window.fetch;
 // `consumed` turns true when the application's own reader of that response
-// body returns done. Only that flag is recorded: no body, header or value is
-// read, and the application gets the original promise, response and stream.
+// body returns done. For the demo-context read alone, `ordinary` then tells
+// whether those same bytes were its exact typed 404. Only these flags are
+// recorded: no body, header or value is kept, and the application gets the
+// original promise, response and stream.
 function observeConsumption(response, record) {
   const stream = response.body;
   if (stream === null) return;
+  const context = new URL(response.url).pathname === "/api/v1/demo/context";
+  const parts = [];
+  const isOrdinary = () => {
+    if (response.status !== 404 || record.method !== "GET" ||
+        response.headers.get("content-type") !== "application/json") return false;
+    try {
+      const body = JSON.parse(parts.join(""));
+      return body.contract === "os.error.v1" &&
+        body.code === "demo_context_unavailable";
+    } catch { return false; }
+  };
   const getReader = stream.getReader;
   stream.getReader = function () {
     const reader = getReader.apply(this, arguments);
     const read = reader.read;
+    const decoder = new TextDecoder();
     reader.read = function () {
       const step = read.apply(this, arguments);
-      step.then((result) => { if (result.done) record.consumed = true; }, () => {});
+      step.then((result) => {
+        if (context && result.value) {
+          parts.push(decoder.decode(result.value, {stream: true}));
+        }
+        if (!result.done) return;
+        if (context) record.ordinary = isOrdinary();
+        record.consumed = true;
+      }, () => {});
       return step;
     };
     return reader;
@@ -410,36 +431,35 @@ NOT_FOUND = (
 DEMO_CONTEXT = "/api/v1/demo/context"
 
 
-def _typed_demo_context(response, *, evidence: dict | None = None) -> bool:
-    """A GET answered with application/json os.error.v1 demo_context_unavailable."""
-    if response.request.method != "GET":
-        return False
-    if response.headers.get("content-type") != "application/json":
-        return False
-    try:
-        body = response.json()
-    except (sync_api.Error, ValueError) as error:
-        if evidence is not None:
-            evidence["body_read_exception_type"] = type(error).__name__
-        return False
-    return (
-        isinstance(body, dict)
-        and body.get("contract") == "os.error.v1"
-        and body.get("code") == "demo_context_unavailable"
-    )
-
-
 class ContextReads:
-    """Claim the nonce journey's context read for application-reader proof.
-
-    Its requestfinished callback only records observations. The journey's
-    settle step correlates its captured response with the existing fetch probe,
-    reader EOF and ordinary-service UI, without a driver body read.
-    """
+    """The page's demo-context reads and the console line each one logs."""
 
     def __init__(self):
-        self.claimed = False
-        self.settle = None
+        self.logged: list[str] = []
+        self.page = None
+
+    def assert_paired(self):
+        """Every logged 404 is one read whose exact typed body the client read.
+
+        The run view repeats this read, so one may be in flight: wait for its
+        other half, never for an unmatched line. The browser's own request-end
+        events are not used; Chromium often reports a fully read reply as
+        aborted instead of finished.
+        """
+        script = (
+            "(path) => window.__fetches"
+            ".map((item) => ({...item, url: new URL(item.url, document.baseURI)}))"
+            ".filter((item) => item.url.pathname === path)"
+            ".map((item) => [item.url.href, item.ordinary === true])"
+        )
+        deadline = time.monotonic() + 5
+        while True:
+            reads = self.page.evaluate(script, DEMO_CONTEXT)
+            expected = [[url, True] for url in self.logged]
+            if reads and reads == expected or time.monotonic() > deadline:
+                break
+            self.page.wait_for_timeout(20)
+        assert reads and reads == expected
 
 
 @pytest.fixture
@@ -452,16 +472,14 @@ def page(browser, evidence, request, page_errors, context_reads):
     context = browser.new_context(viewport={"width": 1440, "height": 960})
     context.add_init_script(PAGE_PROBES)
     page = context.new_page()
-    # One console 404 line is exempt only when its exact source URL pairs with
-    # one observed typed demo-context 404 response. Either event may arrive
-    # first, so the second completes the pair; anything unpaired stays an error.
-    typed, logged = [], []
+    context_reads.page = page
     resource_errors = []
 
     def console(message):
         if message.type != "error":
             return
         source = message.location.get("url", "")
+        expected = message.text == NOT_FOUND and urlsplit(source).path == DEMO_CONTEXT
         resource_errors.append(
             {
                 "kind": "console",
@@ -471,12 +489,10 @@ def page(browser, evidence, request, page_errors, context_reads):
                 "source_path": urlsplit(source).path,
             }
         )
-        if message.text == NOT_FOUND and urlsplit(source).path == DEMO_CONTEXT:
-            if source in typed:
-                typed.remove(source)
-                return
-            logged.append(source)
-        page_errors.append(message.text)
+        # Only the context read's own line may be paired away; see ContextReads.
+        (context_reads.logged if expected else page_errors).append(
+            source if expected else message.text
+        )
 
     def response(reply):
         if reply.status != 404:
@@ -490,112 +506,9 @@ def page(browser, evidence, request, page_errors, context_reads):
         }
         resource_errors.append(record)
 
-    def request_finished(finished):
-        if urlsplit(finished.url).path != DEMO_CONTEXT:
-            return
-        record = {
-            "kind": "requestfinished",
-            "method": finished.method,
-            "path": urlsplit(finished.url).path,
-            "strict_demo_context": False,
-        }
-        resource_errors.append(record)
-        if context_reads.claimed:
-            record["claimed"] = True
-            return
-        classify(finished, record)
-
-    def classify(finished, record):
-        try:
-            reply = finished.response()
-        except sync_api.Error as error:
-            record["response_lookup_exception_type"] = type(error).__name__
-            return
-        if reply is None:
-            record["response_missing"] = True
-            return
-        record["status"] = reply.status
-        record["content_type"] = reply.headers.get("content-type")
-        if reply.status != 404:
-            return
-        record["strict_demo_context"] = _typed_demo_context(reply, evidence=record)
-        if not record["strict_demo_context"]:
-            return
-        if reply.url in logged:
-            logged.remove(reply.url)
-            page_errors.remove(NOT_FOUND)
-        else:
-            typed.append(reply.url)
-
-    def settle(read, reply):
-        """Pair this response only after the stock reader and UI verify it."""
-        assert context_reads.claimed, "claim the read before navigating"
-        probe = {"url": read.url, "method": read.method}
-        matching = (
-            "(probe) => window.__fetches.filter((item) => "
-            "item.method === probe.method && "
-            "new URL(item.url, document.baseURI).href === probe.url)"
-        )
-        record = {
-            "kind": "application_reader",
-            "method": read.method,
-            "path": urlsplit(read.url).path,
-            "status": reply.status,
-            "content_type": reply.headers.get("content-type"),
-            "request_failure": read.failure,
-            "transport_terminal": "unknown",
-            "verification_source": (
-                "stock application reader EOF and ordinary-service guard"
-            ),
-            "strict_demo_context": False,
-        }
-        resource_errors.append(record)
-
-        def consumption():
-            matches = page.evaluate(matching, probe)
-            record["matching_application_fetches"] = [
-                {
-                    "method": item["method"],
-                    "path": urlsplit(item["url"]).path,
-                    "consumed": item["consumed"],
-                }
-                for item in matches
-            ]
-            record["matching_application_fetch_count"] = len(matches)
-            assert len(matches) == 1, (
-                f"{len(matches)} application fetches match the captured context read"
-            )
-            return matches[0]["consumed"]
-
-        record["exact_captured_response"] = (
-            reply.request == read and reply.url == read.url
-        )
-        assert record["exact_captured_response"]
-        assert read.method == "GET" and urlsplit(read.url).path == DEMO_CONTEXT
-        assert not urlsplit(read.url).query and not urlsplit(read.url).fragment
-        assert reply.status == 404
-        assert record["content_type"] == "application/json"
-        consumption()
-        page.wait_for_function(f"(probe) => ({matching})(probe)[0].consumed", arg=probe)
-        assert consumption() is True
-        ordinary = page.get_by_text("ordinary service", exact=True)
-        sync_api.expect(ordinary).to_be_visible()
-        record["ordinary_service_visible"] = True
-        record["strict_demo_context"] = True
-        if reply.url in logged:
-            logged.remove(reply.url)
-            page_errors.remove(NOT_FOUND)
-            record["console_paired"] = True
-        else:
-            typed.append(reply.url)
-            record["console_paired"] = False
-        return record
-
-    context_reads.settle = settle
     page.on("pageerror", lambda error: page_errors.append(str(error)))
     page.on("console", console)
     page.on("response", response)
-    page.on("requestfinished", request_finished)
     try:
         yield page
     finally:
