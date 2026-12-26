@@ -39,7 +39,7 @@ def test_final_receipt_stops_watcher_without_completing_owned_call(
     h.send(start, wait=False)
     call = h.service.router_workers.submit("default", start)
     try:
-        h.until(lambda: (project / "started").exists())
+        h.appears(project / "started")
         h.until(lambda: call.receipt and call.receipt["status"] == "applied")
         assert client.started_ids == {"instance_id": instance, "run_id": call.run_id}
         # Core's callback supplied IDs only: the watcher had to acquire a receipt.
@@ -274,7 +274,7 @@ def test_request_observation_never_fabricates_receipt_or_loses_owner(
     h.service.router_workers.observation_ttl = 300
     start = h.request("start_run", instance, version=1, payload={"edit_mode": "locked"})
     h.send(start, wait=False)
-    h.until(lambda: (project / "started").exists())
+    h.appears(project / "started")
     observation = h.until(
         lambda: (
             v if (v := h.observe(start["request_id"]).json())["core_receipt"] else None
@@ -344,7 +344,7 @@ def test_closing_ingress_promotion_remains_owned_until_final_drain(
     instance = h.create(workflow, project)
     receipt = h.start_run(instance)
     run = receipt["run_id"]
-    h.until(lambda: (project / "started").exists())
+    h.appears(project / "started")
     request = h.request("pause_run", instance, run)
     h.service.router_workers.observation_timeout = 0.01
     try:
@@ -399,7 +399,7 @@ def test_first_stop_drains_second_cancel_and_restart_resumes_once(router_harness
     instance = h.create(workflow, project)
     start = h.start_run(instance)
     run = start["run_id"]
-    h.until(lambda: (project / "started").exists())
+    h.appears(project / "started")
     h.service.request_shutdown()
     # Reading and an explicit second cancellation remain legal during the drain.
     assert (
@@ -1449,7 +1449,7 @@ def test_call_v2_join_fact_is_exact_call_authority(router_factory):
     workers = h.service.router_workers
     call = workers.submit("default", start)
     try:
-        h.until(lambda: (project / "started").exists())
+        h.appears(project / "started")
         h.until(lambda: call.run_id)
         observed = workers.observe("default", start["request_id"], version=2)
         assert observed.holder_joined is False

@@ -1565,10 +1565,14 @@ class Held(list):
         self.released: set[int] = set()
 
     def release(self, index, *, consumed=False):
+        """Let one request go on; return the page's record of reading its reply."""
         route = self[index]
         self.released.add(index)
         probe = {"url": route.request.url, "method": route.request.method}
-        read = f"(probe) => ({PROBED})(probe).filter((item) => item.consumed).length"
+        read = (
+            f"(probe) => ({PROBED})(probe)"
+            ".flatMap((item, index) => item.consumed ? [index] : [])"
+        )
         before = self.page.evaluate(read, probe)
         with self.page.expect_response(
             lambda response: response.request == route.request
@@ -1578,14 +1582,19 @@ class Held(list):
         # read is this reply's. Chromium does not always report the transport's
         # own end, and waiting for that (`Response.finished`) has no deadline.
         self.page.wait_for_function(
-            f"([probe, before]) => ({read})(probe) > before", arg=[probe, before]
+            f"([probe, before]) => ({read})(probe).length > before.length",
+            arg=[probe, before],
         )
+        [new] = set(self.page.evaluate(read, probe)) - set(before)
         if consumed:
             # Network completion is not application consumption: wait for the
             # application's body reader of exactly this request to reach its end.
             wait_consumed(self.page, route.request)
         # Let the reply's render commit before asserting what is shown.
         self.page.evaluate(NEXT_FRAMES)
+        return self.page.evaluate(
+            f"([probe, index]) => ({PROBED})(probe)[index]", [probe, new]
+        )
 
 
 @contextlib.contextmanager
@@ -1932,14 +1941,9 @@ def test_selected_invocation_refresh_keeps_its_own_time_and_history_provenance(
         expect(snapshot.locator("time")).to_have_attribute("datetime", history_time)
         expect(inspector).to_contain_text("node_aaaaaa")
         expect(inspector).not_to_contain_text("refreshed_exact_node")
-        with page.expect_response(
-            lambda response: response.request == held[0].request
-        ) as exact_reply:
-            held.release(0, consumed=True)
+        exact_time = held.release(0, consumed=True)["observedAt"]
     expect(snapshot).to_contain_text("Invocation read")
-    expect(snapshot.locator("time")).to_have_attribute(
-        "datetime", exact_reply.value.json()["observed_at"]
-    )
+    expect(snapshot.locator("time")).to_have_attribute("datetime", exact_time)
     expect(inspector).to_contain_text("refreshed_exact_node")
     expect(inspector).not_to_contain_text("node_aaaaaa")
     assert fake_router.calls.count("run:invocations") > exact_reads
@@ -1949,19 +1953,12 @@ def test_selected_invocation_refresh_keeps_its_own_time_and_history_provenance(
         page.get_by_role("button", name="Refresh", exact=True).click()
         wait_held(page, held, 2)
         # The shared EOF helper intentionally requires one unique URL. These
-        # repeated exact GETs instead bind responses to their held Request and
-        # wait for every matching application body reader after the late reply.
-        with page.expect_response(
-            lambda response: response.request == held[1].request
-        ) as latest_reply:
-            held.release(1)
-        latest_time = latest_reply.value.json()["observed_at"]
+        # repeated exact GETs instead use the record of their own released reply
+        # and wait for every matching body reader after the late one.
+        latest_time = held.release(1)["observedAt"]
         expect(snapshot.locator("time")).to_have_attribute("datetime", latest_time)
-        with page.expect_response(
-            lambda response: response.request == held[0].request
-        ) as late_reply:
-            held.release(0)
-        assert late_reply.value.json()["observed_at"] != latest_time
+        late_time = held.release(0)["observedAt"]
+        assert late_time and late_time != latest_time
         probe = {"url": held[0].request.url, "method": "GET"}
         page.wait_for_function(
             f"(probe) => {{ const reads = ({PROBED})(probe); "
@@ -2003,11 +2000,8 @@ def test_selected_invocation_refresh_keeps_its_own_time_and_history_provenance(
         expect(inspector).to_contain_text("other_target_node")
         expect(inspector.locator(".inspector-identity")).to_contain_text("a" * 32)
         other_time = snapshot.locator("time").get_attribute("datetime")
-        with page.expect_response(
-            lambda response: response.request == held[0].request
-        ) as stale_target_reply:
-            held.release(0)
-        assert stale_target_reply.value.json()["observed_at"] != other_time
+        stale_time = held.release(0)["observedAt"]
+        assert stale_time and stale_time != other_time
         probe = {"url": held[0].request.url, "method": "GET"}
         page.wait_for_function(
             f"(probe) => {{ const reads = ({PROBED})(probe); "
@@ -2093,7 +2087,8 @@ def test_graph_is_read_only_with_tables_and_records_the_layout_comparison(
             graph = page.get_by_role("region", name="Graph")
             # Both captures have two planes: the chooser must render, then choose.
             plane_choice = graph.get_by_role("combobox", name="Plane")
-            expect(plane_choice).to_be_visible()
+            # The page first loads this whole graph through the real services.
+            expect(plane_choice).to_be_visible(timeout=30_000)
             plane_choice.select_option(plane)
             for kind in ("Nodes", "Routes"):
                 table = page.get_by_role("table", name=f"{kind} of plane {plane}")

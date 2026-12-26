@@ -44,13 +44,16 @@ window.__fetches = [];
 const originalFetch = window.fetch;
 // `consumed` turns true when the application's own reader of that response
 // body returns done. For the demo-context read alone, `ordinary` then tells
-// whether those same bytes were its exact typed 404. Only these flags are
-// recorded: no body, header or value is kept, and the application gets the
-// original promise, response and stream.
+// whether those same bytes were its exact typed 404, and for a read of one
+// exact invocation `observedAt` holds its observation time. Nothing else of a
+// body or header is kept, and the application gets the original promise,
+// response and stream.
 function observeConsumption(response, record) {
   const stream = response.body;
   if (stream === null) return;
-  const context = new URL(response.url).pathname === "/api/v1/demo/context";
+  const url = new URL(response.url);
+  const context = url.pathname === "/api/v1/demo/context";
+  const invocation = url.searchParams.has("invocation_id");
   const parts = [];
   const isOrdinary = () => {
     if (response.status !== 404 || record.method !== "GET" ||
@@ -61,6 +64,9 @@ function observeConsumption(response, record) {
         body.code === "demo_context_unavailable";
     } catch { return false; }
   };
+  const observedAt = () => {
+    try { return JSON.parse(parts.join("")).observed_at; } catch { return null; }
+  };
   const getReader = stream.getReader;
   stream.getReader = function () {
     const reader = getReader.apply(this, arguments);
@@ -69,11 +75,12 @@ function observeConsumption(response, record) {
     reader.read = function () {
       const step = read.apply(this, arguments);
       step.then((result) => {
-        if (context && result.value) {
+        if ((context || invocation) && result.value) {
           parts.push(decoder.decode(result.value, {stream: true}));
         }
         if (!result.done) return;
         if (context) record.ordinary = isOrdinary();
+        if (invocation) record.observedAt = observedAt();
         record.consumed = true;
       }, () => {});
       return step;

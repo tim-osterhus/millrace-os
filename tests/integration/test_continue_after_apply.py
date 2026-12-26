@@ -44,7 +44,7 @@ def continued(router_harness, workflow_files):
     assert h.http.post(endpoint, json=body).status_code == 202
     h.until(lambda: h.read(instance, run)["run_gate"])
     (project / "release").touch()
-    h.until(lambda: (project / "first.runs").exists())
+    h.appears(project / "first.runs")
     try:
         yield h, workflow, project, instance, run, endpoint, body
     finally:
@@ -683,12 +683,12 @@ def hosted(router_harness, workflow_files, monkeypatch, request):
         )
         behind_pause(lambda: h.send(request, wait=False))
         run = h.send(request)["run_id"]
-        h.until(lambda: (project / "started").exists())
+        h.appears(project / "started")
         return run, "release"
 
     def accept():
         run = h.start_run(instance, mode="live")["run_id"]
-        h.until(lambda: (project / "started").exists())
+        h.executing(project, instance, run)
         client = h.service.router_client
         execute = client.execute_request
 
@@ -707,7 +707,7 @@ def hosted(router_harness, workflow_files, monkeypatch, request):
         if "accept_held" in begin_with:
             h.until(lambda: accepts(h.read(instance, run)))
             return run, endpoint, body
-        h.until(lambda: (project / "first.runs").exists())
+        h.appears(project / "first.runs")
         return run, "first.finish"
 
     begin_with.update(start=start, accept=accept)
@@ -912,7 +912,7 @@ def test_replayed_stop_never_claims_another_services_run(
     monkeypatch.setattr(client, "execute_request", slow_entry)
     stopping = threading.Thread(target=h.service.stop)
     try:
-        h.until(lambda: (project / "started").exists())
+        h.appears(project / "started")
         [run] = [
             row["id"] for row in h.read(instance)["runs"] if row["status"] == "running"
         ]
@@ -987,7 +987,7 @@ def test_escalation_leaves_a_run_that_another_service_resumed(hosted, own, monke
         h.until(lambda: active_calls(h) == [pause["request_id"]])
     else:
         run, finish = h.start_run(instance, mode="live")["run_id"], "release"
-        h.until(lambda: (project / "started").exists())
+        h.appears(project / "started")
     client, workers = h.service.router_client, h.service.router_workers
     inspect, scan, unrelated = client.inspect_run, threading.Event(), threading.Event()
 
@@ -1024,7 +1024,7 @@ def test_escalation_leaves_a_run_that_another_service_resumed(hosted, own, monke
         other = subprocess.Popen(
             [sys.executable, "-c", EXECUTE, str(h.home), json.dumps(resume)]
         )
-        h.until(lambda: (project / "reviewing").exists())
+        h.appears(project / "reviewing")
         workers.request_shutdown(cancel=True)
         scan.set()
         time.sleep(0.5)
@@ -1049,7 +1049,7 @@ def test_shutdown_stops_its_own_resume_that_applies_after_the_pause(
     h, project, instance, _, _ = hosted
     slow_review(h)
     run = h.start_run(instance, mode="live")["run_id"]
-    h.until(lambda: (project / "started").exists())
+    h.appears(project / "started")
     assert h.send(h.request("pause_run", instance, run))["status"] == "applied"
     (project / "release").touch()
     paused = h.settled(instance, run, "paused")
@@ -1077,7 +1077,7 @@ def test_shutdown_stops_its_own_resume_that_applies_after_the_pause(
         other = subprocess.Popen(
             [sys.executable, "-c", EXECUTE, str(h.home), json.dumps(resume)]
         )
-        h.until(lambda: (project / "reviewing").exists())
+        h.appears(project / "reviewing")
         entering.set()
         h.until(lambda: read()["controls"][-1]["operation"] == "pause_run")
         assert stopping.is_alive()  # its admitted work is still executing
@@ -1101,7 +1101,7 @@ def paused_before_review(h, project, instance):
     """A run paused after its first node; a resume then runs its second one."""
     slow_review(h)
     run = h.start_run(instance, mode="live")["run_id"]
-    h.until(lambda: (project / "started").exists())
+    h.appears(project / "started")
     assert h.send(h.request("pause_run", instance, run))["status"] == "applied"
     (project / "release").touch()
     state = h.settled(instance, run, "paused")
@@ -1137,7 +1137,7 @@ def test_returned_queued_resume_belongs_to_the_controller_that_took_it(
 def test_shutdown_replaces_a_stop_that_a_closing_controller_refused(closing):
     owner, _, begin, reached, leave = closing
     project, instance, run, _, _ = begin(wait=True)
-    owner.until(lambda: (project / "started").exists())
+    owner.appears(project / "started")
     owner.send(owner.request("pause_run", instance, run))
     (project / "release").touch()
     assert reached.wait(5)  # the start call still holds the closing controller
@@ -1184,7 +1184,7 @@ def foreign(router_harness, request, monkeypatch):
     )
 
     try:
-        h.until(lambda: (project / "started").exists())
+        h.appears(project / "started")
         [run] = [row["id"] for row in h.read(instance)["runs"]]
         if late:
             # Core records the start right after the first read of the run, so that
@@ -1328,7 +1328,7 @@ def holder(router_harness):
                 [sys.executable, "-c", HOLD, str(h.home), request, str(project)]
             )
         )
-        h.until(lambda: (project / "holding").exists())
+        h.appears(project / "holding")
         return processes[0]
 
     try:
@@ -1347,7 +1347,7 @@ def test_apply_hands_the_run_over_with_its_queued_accept(
     h, project, instance, hold = holder
     client, workers = h.service.router_client, h.service.router_workers
     run = h.start_run(instance, mode="live")["run_id"]
-    h.until(lambda: (project / "started").exists())
+    h.executing(project, instance, run)
     execute, returning = client.execute_request, threading.Event()
 
     def queued(home, request, **kwargs):
@@ -1375,7 +1375,7 @@ def test_apply_hands_the_run_over_with_its_queued_accept(
     time.sleep(0.5)
     assert stopping.is_alive()  # the Apply still observes its accept
     (project / "serve").touch()
-    h.until(lambda: (project / "first.runs").exists())
+    h.appears(project / "first.runs")
     if slow:
         time.sleep(1)  # the other service already executes the run
         returning.set()
@@ -1420,7 +1420,7 @@ def test_resume_handed_over_during_shutdown_is_not_stopped(holder, monkeypatch):
     stopping = threading.Thread(target=h.service.stop)
     stopping.start()
     (project / "serve").touch()
-    h.until(lambda: (project / "reviewing").exists())
+    h.appears(project / "reviewing")
     time.sleep(1)  # the other service already executes the run
     returning.set()
     time.sleep(0.5)
@@ -1589,7 +1589,7 @@ def test_shutdown_stops_work_that_outlives_its_command(router_harness, workflow_
     assert h.http.post(endpoint, json=body).status_code == 202
     h.until(lambda: h.read(instance, run)["run_gate"])
     (project / "release").touch()
-    h.until(lambda: (project / "helping").exists())
+    h.appears(project / "helping")
     accept = finished_apply(h, endpoint, body)["continuation"]["accept_request_id"]
     h.until(lambda: active_calls(h) == [accept])
     [root] = [
@@ -1770,7 +1770,7 @@ def test_returning_holder_does_not_claim_another_services_run(
 
     monkeypatch.setattr(Store, "close", slow_close)
     run = h.send(start)["run_id"]
-    h.until(lambda: (project / "started").exists())
+    h.appears(project / "started")
     armed.set()
     if later == "resumed_run":
         assert h.send(h.request("pause_run", instance, run))["status"] == "applied"
@@ -1797,7 +1797,7 @@ def test_returning_holder_does_not_claim_another_services_run(
             [sys.executable, "-c", EXECUTE, str(h.home), json.dumps(request)]
         )
         busy = "reviewing" if later == "resumed_run" else "started"
-        h.until(lambda: (project / busy).exists())
+        h.appears(project / busy)
         [current] = [
             row["id"]
             for row in client.inspect_instance("default", instance)["runs"]

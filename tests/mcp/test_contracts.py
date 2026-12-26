@@ -203,7 +203,8 @@ def test_selected_protocol_cannot_admit_tools(real_os, tmp_path, monkeypatch):
                 process.stdin.write(json.dumps(message) + "\n")
                 process.stdin.flush()
                 if "id" in message:
-                    assert select.select([process.stdout], [], [], 5)[0]
+                    # The first reply also waits for the server's interpreter to start.
+                    assert select.select([process.stdout], [], [], 30)[0]
                     reply = json.loads(process.stdout.readline())
                     assert reply["id"] == message["id"]
                     replies[reply["id"]] = reply

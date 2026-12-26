@@ -162,6 +162,14 @@ class RouterHarness:
             time.sleep(0.01)
         raise AssertionError(f"condition did not become true: {last!r}")
 
+    def appears(self, marker):
+        """Wait for a file that a newly started process writes.
+
+        Starting an interpreter takes seconds on a busy machine; the limit only
+        ends a wait for a process that never gets there.
+        """
+        self.until(marker.exists, timeout=20)
+
     def send(self, request, *, wait=True):
         first = self.post("requests", {"home": "default", "request": request})
         assert first["contract"] == "millrace-os-router-call/v1"
@@ -176,7 +184,7 @@ class RouterHarness:
             receipt = observation["core_receipt"]
             return receipt if receipt and receipt["status"] != "queued" else None
 
-        return self.until(final)
+        return self.until(final, timeout=20)
 
     def request(
         self,
@@ -242,7 +250,7 @@ class RouterHarness:
         The command runs slightly earlier than its record, which still advances
         the run's state version. Read a version to act on only after this.
         """
-        self.until(lambda: (project / "started").exists())
+        self.appears(project / "started")
 
         def recorded():
             state = self.read(instance, run)

@@ -180,7 +180,7 @@ def test_valid_over_budget_instance_keeps_lifecycle_while_strict_views_refuse(
     started = h.send(start)
     assert started["status"] == "applied"
     run = started["run_id"]
-    h.until(lambda: (project / "started").exists())
+    h.appears(project / "started")
     too_large(strict(h, start["request_id"], instance))
     expected.append("inspect_run_page")
     lifecycle = h.observe(start["request_id"], instance_id=instance, run_id=run)
@@ -220,7 +220,7 @@ def test_valid_over_budget_instance_keeps_lifecycle_while_strict_views_refuse(
     (project / "release").unlink()
     (project / "started").unlink()
     second = h.start_run(instance)["run_id"]
-    h.until(lambda: (project / "started").exists())
+    h.appears(project / "started")
     h.service.request_shutdown(cancel=True)
     h.service.stop()
     assert all(row["joined"] for row in h.service.router_workers.snapshot())
