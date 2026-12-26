@@ -1,6 +1,6 @@
 <div align="center">
   <p>
-    <a href="https://pypi.org/project/millrace-os/"><img alt="PyPI v0.23.3" src="https://img.shields.io/badge/pypi-v0.23.3-orange.svg"></a>
+    <a href="https://pypi.org/project/millrace-os/"><img alt="PyPI v0.23.4" src="https://img.shields.io/badge/pypi-v0.23.4-orange.svg"></a>
     <a href="https://www.python.org/downloads/"><img alt="Python 3.12+" src="https://img.shields.io/badge/python-3.12+-blue.svg"></a>
     <a href="https://github.com/tim-osterhus/millrace-os/blob/main/LICENSE"><img alt="Apache-2.0 license" src="https://img.shields.io/badge/license-Apache--2.0-green.svg"></a>
   </p>
@@ -18,21 +18,21 @@ Core owns instance inventory, execution, receipts, planes, and writer state. OS 
 
 ## Install
 
-Millrace OS 0.23.3 requires Python 3.12 or newer. Install the base service with:
+Millrace OS 0.23.4 requires Python 3.12 or newer. Install the base service with:
 
 ```bash
-python -m pip install 'millrace-os==0.23.3'
+python -m pip install 'millrace-os==0.23.4'
 ```
 
 For the router operations below, install the router extra:
 
 ```bash
-python -m pip install 'millrace-os[router]==0.23.3'
+python -m pip install 'millrace-os[router]==0.23.4'
 ```
 
-The router extra selects `millrace-plus[router]>=0.23.2,<0.24.0`, which brings in Core. The OS 0.23.3 release pairs Core 0.23.3, Plus 0.23.5, and OS 0.23.3 with the `millrace-router-execution/v2` contract. The base service starts independently of Core and Plus. Router operations require compatible components.
+The router extra selects `millrace-plus[router]>=0.23.2,<0.24.0`, which brings in Core. The OS 0.23.4 release pairs Core 0.23.3, Plus 0.23.5, and OS 0.23.4 with the `millrace-router-execution/v2` contract. The base service starts independently of Core and Plus. Router operations require compatible components.
 
-The optional `mcp` extra provides a foreground bridge for Python 3.12 and 3.13. See [MCP configuration and transports](https://github.com/tim-osterhus/millrace-os/blob/v0.23.3/docs/mcp.md).
+The optional `mcp` extra provides a foreground bridge for Python 3.12 and 3.13. See [MCP configuration and transports](https://github.com/tim-osterhus/millrace-os/blob/v0.23.4/docs/mcp.md).
 
 ## Operate a Core home
 
@@ -48,7 +48,7 @@ On macOS, the following command records the native process identity for verified
 millrace-os serve --router-state-home main=/absolute/path/to/core-state
 ```
 
-The service creates an owner-only bearer credential. Open the stock dashboard from another terminal to choose an instance and run. The dashboard shows the run's graph, activity, reports, revisions, and available controls. See the [stock dashboard guide](https://github.com/tim-osterhus/millrace-os/blob/v0.23.3/docs/dashboard.md).
+The service creates an owner-only bearer credential. Open the stock dashboard from another terminal to choose an instance and run. The dashboard shows the run's graph, activity, reports, revisions, and available controls. See the [stock dashboard guide](https://github.com/tim-osterhus/millrace-os/blob/v0.23.4/docs/dashboard.md).
 
 ```bash
 millrace-os open --stock --home main
@@ -57,9 +57,9 @@ millrace-os open --stock --home main
 The browser is optional. Authenticated clients of a service share its saved
 presentation preferences. OS stores these preferences in its configuration
 directory, separate from execution settings and control requests. See the
-[presentation guide](https://github.com/tim-osterhus/millrace-os/blob/v0.23.3/docs/presentation.md).
+[presentation guide](https://github.com/tim-osterhus/millrace-os/blob/v0.23.4/docs/presentation.md).
 
-The headless client uses the same API. See [headless router operation](https://github.com/tim-osterhus/millrace-os/blob/v0.23.3/docs/router-operation.md) for control requests and deterministic authoring.
+The headless client uses the same API. See [headless router operation](https://github.com/tim-osterhus/millrace-os/blob/v0.23.4/docs/router-operation.md) for control requests and deterministic authoring.
 
 ```bash
 millrace-os router instances --home main
@@ -72,11 +72,11 @@ millrace-os router request --home main --file saved-request.json
 Install the matching Core, Plus, and OS packages, then run the demo without a model or provider key.
 
 ```bash
-python -m pip install 'millrace-ai==0.23.3' 'millrace-plus==0.23.5' 'millrace-os==0.23.3'
+python -m pip install 'millrace-ai==0.23.3' 'millrace-plus==0.23.5' 'millrace-os==0.23.4'
 millrace demo --no-open --output ./millrace-demo-results
 ```
 
-Open the printed loopback URL. After the report appears, select **Finish** and wait for the terminal to report completion. The output directory contains `report.html`, `report.json`, and `execution.json`. The demo owns a separate temporary service and workspace. See [owned demo sessions](https://github.com/tim-osterhus/millrace-os/blob/v0.23.3/docs/demo.md).
+Open the printed loopback URL. After the report appears, select **Finish** and wait for the terminal to report completion. The output directory contains `report.html`, `report.json`, and `execution.json`. The demo owns a separate temporary service and workspace. See [owned demo sessions](https://github.com/tim-osterhus/millrace-os/blob/v0.23.4/docs/demo.md).
 
 ## Receipts and controller ownership
 
@@ -93,4 +93,4 @@ Workflow Apply freezes a draft, pauses its exact run, observes quiescence and fi
 - `workflow_drafts.py` stores drafts and serializes cooperating OS publications.
 - `api.py`, `contracts.py`, and `cli.py` define the shared HTTP and headless client surface.
 
-The [API](https://github.com/tim-osterhus/millrace-os/blob/v0.23.3/docs/api-foundations.md) and [service foundations](https://github.com/tim-osterhus/millrace-os/blob/v0.23.3/docs/foundation.md) document trust, storage, and recovery. The package includes prebuilt dashboard assets and [license notices](https://github.com/tim-osterhus/millrace-os/blob/v0.23.3/LICENSE).
+The [API](https://github.com/tim-osterhus/millrace-os/blob/v0.23.4/docs/api-foundations.md) and [service foundations](https://github.com/tim-osterhus/millrace-os/blob/v0.23.4/docs/foundation.md) document trust, storage, and recovery. The package includes prebuilt dashboard assets and [license notices](https://github.com/tim-osterhus/millrace-os/blob/v0.23.4/LICENSE).

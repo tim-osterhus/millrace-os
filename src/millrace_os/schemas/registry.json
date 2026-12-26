@@ -198,7 +198,7 @@
     },
     {
       "contract_id": "Read-Version",
-      "sha256": "ed44ac271d15dbe42d1aca703c74d816b87907af536c7a33096c8994e52e648c",
+      "sha256": "7c3ad306c66e23b3399f5a302ed2a21cee68b0de6d4b854db7307e732c7475d4",
       "version": 1
     },
     {
@@ -308,7 +308,7 @@
     },
     {
       "contract_id": "Version",
-      "sha256": "0828bbb5fff0b5dd2a9c93e14f9ed2b687853d8496a650415ed6540dac59707b",
+      "sha256": "07218143207686a7ddedbfb95916f639bdf16f229e05451b2ef30c3b1eda26c7",
       "version": 1
     },
     {

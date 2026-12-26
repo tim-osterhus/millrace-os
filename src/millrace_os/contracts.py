@@ -66,7 +66,7 @@ class Read(Contract, Generic[T]):  # noqa: UP046 - Pydantic generic schema names
 
 class Version(Contract):
     package: Literal["millrace-os"] = "millrace-os"
-    version: Literal["0.23.3"] = "0.23.3"
+    version: Literal["0.23.4"] = "0.23.4"
     api: Literal["v1"] = "v1"
 
 

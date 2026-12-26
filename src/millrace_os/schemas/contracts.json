@@ -3219,8 +3219,8 @@
             "type": "string"
           },
           "version": {
-            "const": "0.23.3",
-            "default": "0.23.3",
+            "const": "0.23.4",
+            "default": "0.23.4",
             "title": "Version",
             "type": "string"
           }
@@ -4905,8 +4905,8 @@
         "type": "string"
       },
       "version": {
-        "const": "0.23.3",
-        "default": "0.23.3",
+        "const": "0.23.4",
+        "default": "0.23.4",
         "title": "Version",
         "type": "string"
       }

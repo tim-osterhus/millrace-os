@@ -1,7 +1,7 @@
 # Independent OS service foundation
 
 Python 3.12, FastAPI 0.116.1, Pydantic 2.11.9 and uvicorn 0.35.0 are the
-foundation stack for Millrace OS 0.23.3. The base service has no Core or Plus dependency. Install `millrace-os[router]==0.23.3` for the optional public controls.
+foundation stack for Millrace OS 0.23.4. The base service has no Core or Plus dependency. Install `millrace-os[router]==0.23.4` for the optional public controls.
 The wheel includes OS migration resources and needs no source checkout.
 
 After the exact Core 0.23.3 and Plus 0.23.5 wheels are available on PyPI, refresh

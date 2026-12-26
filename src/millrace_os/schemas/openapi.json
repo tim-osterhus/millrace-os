@@ -3962,8 +3962,8 @@
             "type": "string"
           },
           "version": {
-            "const": "0.23.3",
-            "default": "0.23.3",
+            "const": "0.23.4",
+            "default": "0.23.4",
             "title": "Version",
             "type": "string"
           }
@@ -4329,7 +4329,7 @@
   },
   "info": {
     "title": "Millrace OS",
-    "version": "0.23.3"
+    "version": "0.23.4"
   },
   "jsonSchemaDialect": "https://json-schema.org/draft/2020-12/schema",
   "openapi": "3.1.0",
