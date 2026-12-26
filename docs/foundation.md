@@ -5,14 +5,32 @@ foundation stack for Millrace OS 0.23.3. The base service has no Core or Plus de
 The wheel includes OS migration resources and needs no source checkout.
 
 After the exact Core 0.23.3 and Plus 0.23.5 wheels are available on PyPI, refresh
-`uv.lock` from public PyPI with those upstream versions fixed. CI
-checks the lock with `uv lock --check --no-sources --python 3.12` and installs
-the frozen development and router environment. The OS project is the editable
-root in the lock. Before tagging, verify the upstream wheel hashes against the
-lock, rebuild the OS distributions from that source, and freeze the upstream
-wheel and OS artifact hashes in the publication workflow.
+`uv.lock` from public PyPI with those upstream versions fixed. The OS project is
+the editable root in the lock. `UPSTREAM` in `.github/ci/release_artifact.py` pins
+both versions and wheel hashes, and CI compares them with the lock and with the
+public registry.
 
-Builds use the fixed `SOURCE_DATE_EPOCH=1580601600`, independent of publication-control pin commits. Build with `uv build --force-pep517`.
+Builds use the fixed `SOURCE_DATE_EPOCH=1580601600`. Build with `uv build --force-pep517`.
+
+CI builds the wheel and sdist once on Linux. Every test lane installs that exact
+wheel, and `.github/ci/suite_report.py` refuses a lane that misses a test, has an
+unlisted skip or ran against other bytes:
+
+| Job | Runs |
+| --- | --- |
+| `prepare` | Lock and upstream checks, stock frontend rebuild, the one build |
+| `linux` | Whole suite without the MCP profile, lint, base installation of both archives |
+| `browser` | Whole browser suite in the pinned Chromium, zero skips |
+| `macos` | Whole suite with the MCP profile, that profile on Python 3.13, native process identity |
+| `qualification` | Rechecks every lane; on a release branch, packs the qualified archives |
+
+To release a version, push its commit to `codex/vX.Y.Z-os-release` and wait for CI
+to succeed there. Then tag that same commit `vX.Y.Z`. The publication workflow
+accepts only the archives that the branch's one successful CI run qualified. It
+neither rebuilds nor reruns tests, and refuses missing, expired, changed or
+ambiguous evidence. Qualified archives are kept for 30 days. If a job is cancelled
+or fails for a reason outside the source, rerun the failed jobs of that run. Do
+not delete and push the branch again: a second run for the commit is ambiguous.
 
 `millrace-os serve` starts the foreground service on a configured loopback
 host and nonzero port (default 127.0.0.1:8731). If that port is in use, startup

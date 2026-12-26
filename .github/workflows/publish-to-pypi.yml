@@ -1,119 +1,55 @@
 name: Publish to PyPI
 
+# The release commit is first pushed to codex/vX.Y.Z-os-release. CI builds and
+# qualifies its distributions there. The tag publishes exactly those bytes.
 on:
   push:
-    tags: [v0.23.3]
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+      - '!v0.23.3'
 
 permissions:
   contents: read
 
 env:
-  # Independent of the commit containing only publication digest pins.
-  SOURCE_DATE_EPOCH: '1580601600'
   PYTHONDONTWRITEBYTECODE: '1'
-  # Fill these pins after the exact public dependencies and release artifacts are verified.
-  EXPECTED_WHEEL_SHA256: 'd9edcf04c60fc841abcefc8b4c9abdb4097b6ae1a5929949f6ad5b78c9a0878a'
-  EXPECTED_SDIST_SHA256: '4dd2e6c7e69e28714e1f082088c87587fa3ed045ee4785194bf584aabbd870c1'
-  CORE_WHEEL_SHA256: '0a4eee555953319c09c7bcff044a7640eff3512f49947305544a0a65c9685a8a'
-  PLUS_WHEEL_SHA256: 'd2fdb03b5c9a4ffdfd626d4e1381d066b727fe8f0302e9a400fb4a6cae246b28'
 
 jobs:
-  tests:
-    uses: ./.github/workflows/ci.yml
-  build:
-    needs: tests
-    runs-on: ubuntu-latest
+  validate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      artifact: ${{ steps.handoff.outputs.artifact-id }}
+      wheel: ${{ steps.qualified.outputs.wheel }}
+      sdist: ${{ steps.qualified.outputs.sdist }}
+      wheel_sha: ${{ steps.qualified.outputs.wheel_sha }}
+      sdist_sha: ${{ steps.qualified.outputs.sdist_sha }}
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
         with:
           persist-credentials: false
-      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86
-        with:
-          version: 0.13.5
-          checksum: f68d291c75783122dad58ab77def0e13f3233f358731db5d6d7e8715603b928f
-      - name: Require final public registry lock and exact upstream artifacts
-        run: |
-          test -f uv.lock
-          uv lock --check --no-sources --python 3.12
-          uv run --no-project --python 3.12 python - <<'PY'
-          import hashlib, json, os, re, tomllib, urllib.request
-          from pathlib import Path
-          for key in ['EXPECTED_WHEEL_SHA256', 'EXPECTED_SDIST_SHA256', 'CORE_WHEEL_SHA256', 'PLUS_WHEEL_SHA256']:
-              assert re.fullmatch('[0-9a-f]{64}', os.environ[key]), key + ' must be frozen before tagging'
-          project = tomllib.loads(Path('pyproject.toml').read_text())
-          assert project['project']['version'] == '0.23.3'
-          assert not project.get('tool', {}).get('uv', {}).get('sources')
-          lock = tomllib.loads(Path('uv.lock').read_text())
-          versions = {'millrace-os': '0.23.3', 'millrace-ai': '0.23.3', 'millrace-plus': '0.23.5'}
-          selected = {}
-          for package in lock['package']:
-              name, source = package['name'], package['source']
-              if name == 'millrace-os':
-                  assert source == {'editable': '.'}
-              else:
-                  assert source == {'registry': 'https://pypi.org/simple'}, source
-              if name in versions:
-                  assert name not in selected, name
-                  assert package['version'] == versions[name], name
-                  selected[name] = package
-          assert set(selected) == set(versions), selected.keys()
-          for name, key in [('millrace-ai', 'CORE'), ('millrace-plus', 'PLUS')]:
-              expected = os.environ[key + '_WHEEL_SHA256']
-              with urllib.request.urlopen('https://pypi.org/pypi/' + name + '/' + versions[name] + '/json', timeout=60) as response:
-                  release = json.load(response)
-              filename = name.replace('-', '_') + '-' + versions[name] + '-py3-none-any.whl'
-              wheel, = [item for item in release['urls'] if item['filename'] == filename]
-              assert not wheel['yanked'], name
-              assert wheel['digests']['sha256'] == expected, name
-              locked, = [item for item in selected[name]['wheels'] if item['url'] == wheel['url']]
-              assert locked['hash'] == 'sha256:' + expected, name
-              with urllib.request.urlopen(wheel['url'], timeout=60) as response:
-                  assert hashlib.sha256(response.read()).hexdigest() == expected, name
-          PY
-          uv sync --frozen --no-editable --extra dev --extra router --python 3.12
-      - name: Build selected distributions
-        run: |
-          test ! -e dist
-          uv build --python 3.12 --force-pep517
-      - name: Verify exact artifact set, digests, and payload exclusions
-        run: |
-          .venv/bin/python - <<'PY'
-          import hashlib, os, tarfile, zipfile
-          from pathlib import Path
-          expected = {
-              'millrace_os-0.23.3-py3-none-any.whl': os.environ['EXPECTED_WHEEL_SHA256'],
-              'millrace_os-0.23.3.tar.gz': os.environ['EXPECTED_SDIST_SHA256'],
-          }
-          assert {p.name for p in Path('dist').iterdir() if p.is_file()} - {'.gitignore'} == set(expected)
-          lines = []
-          for name, digest in expected.items():
-              path = Path('dist') / name
-              assert hashlib.sha256(path.read_bytes()).hexdigest() == digest, name
-              if name.endswith('.whl'):
-                  with zipfile.ZipFile(path) as archive:
-                      members = archive.namelist()
-              else:
-                  with tarfile.open(path) as archive:
-                      members = archive.getnames()
-                      assert any(member.endswith('/uv.lock') for member in members)
-              assert not any('/.github/' in '/' + member or member.endswith('/.gitignore') for member in members)
-              lines.append(digest + '  ' + str(path))
-          Path('release-sha256.txt').write_text('\n'.join(lines) + '\n')
-          PY
-      - name: Check source unchanged
-        run: git diff --exit-code
+          fetch-depth: 0
+      - name: Recheck exact upstream artifacts
+        run: python3 .github/ci/release_artifact.py upstream
+      - name: Resolve qualified distribution bytes for the tag
+        id: qualified
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/ci/release_artifact.py resolve "$RUNNER_TEMP/pypi-distributions"
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        id: handoff
         with:
-          name: pypi-distributions
+          name: pypi-distributions-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/pypi-distributions/
           if-no-files-found: error
-          path: |
-            dist/millrace_os-0.23.3-py3-none-any.whl
-            dist/millrace_os-0.23.3.tar.gz
-            release-sha256.txt
+
   publish:
-    needs: build
-    if: github.ref == 'refs/tags/v0.23.3'
-    runs-on: ubuntu-latest
+    needs: validate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     environment: pypi
     permissions:
       contents: read
@@ -121,33 +57,30 @@ jobs:
     steps:
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
         with:
-          name: pypi-distributions
-          path: release/
-      - name: Verify downloaded artifact set and exact digests
+          artifact-ids: ${{ needs.validate.outputs.artifact }}
+          merge-multiple: true
+          path: dist/
+      - name: Verify qualified bytes before uploading
+        env:
+          WHEEL: ${{ needs.validate.outputs.wheel }}
+          SDIST: ${{ needs.validate.outputs.sdist }}
+          WHEEL_SHA: ${{ needs.validate.outputs.wheel_sha }}
+          SDIST_SHA: ${{ needs.validate.outputs.sdist_sha }}
         run: |
-          python - <<'PY'
-          import hashlib, os
+          python3 - <<'PY'
+          import hashlib
+          import os
           from pathlib import Path
-          expected = {
-              'millrace_os-0.23.3-py3-none-any.whl': os.environ['EXPECTED_WHEEL_SHA256'],
-              'millrace_os-0.23.3.tar.gz': os.environ['EXPECTED_SDIST_SHA256'],
-          }
-          root = Path('release')
-          assert root.is_dir() and not root.is_symlink()
-          assert {p.name for p in root.iterdir()} == {'dist', 'release-sha256.txt'}
-          manifest = root / 'release-sha256.txt'
-          assert manifest.is_file() and not manifest.is_symlink()
-          packages = root / 'dist'
-          assert packages.is_dir() and not packages.is_symlink()
-          assert {p.name for p in packages.iterdir()} == set(expected)
+
+          expected = {os.environ[key]: os.environ[key + "_SHA"] for key in ("WHEEL", "SDIST")}
+          assert len(expected) == 2
+          dist = Path("dist")
+          assert {path.name for path in dist.iterdir()} == set(expected)
           for name, digest in expected.items():
-              path = packages / name
+              path = dist / name
               assert path.is_file() and not path.is_symlink(), name
               assert hashlib.sha256(path.read_bytes()).hexdigest() == digest, name
-          assert manifest.read_text() == ''.join(
-              digest + '  dist/' + name + '\n' for name, digest in expected.items()
-          )
           PY
       - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086
         with:
-          packages-dir: release/dist/
+          packages-dir: dist/

@@ -4,7 +4,6 @@ on:
   push:
     branches: [main, 'codex/**']
   pull_request:
-  workflow_call:
   workflow_dispatch:
 
 permissions:
@@ -15,9 +14,17 @@ env:
   PYTHONDONTWRITEBYTECODE: '1'
   PYTEST_DISABLE_PLUGIN_AUTOLOAD: '1'
 
+# `prepare` builds the distributions once and every lane tests those bytes. The
+# job names are release evidence: keep JOBS in .github/ci/release_artifact.py
+# equal to them. Artifact IDs travel as job outputs, so rerunning only a failed
+# or cancelled lane reuses the finished ones.
 jobs:
-  verify:
-    runs-on: macos-15
+  prepare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      candidate: ${{ steps.identity.outputs.candidate }}
+      inputs: ${{ steps.upload.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
         with:
@@ -25,35 +32,21 @@ jobs:
       - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86
         with:
           version: 0.13.5
-      - name: Require final public registry lock
+          checksum: f68d291c75783122dad58ab77def0e13f3233f358731db5d6d7e8715603b928f
+      - name: Read exact candidate identity
+        id: identity
         run: |
-          test -f uv.lock
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          python3 .github/ci/release_artifact.py candidate >> "$GITHUB_OUTPUT"
+      - name: Require final public registry lock and exact upstream artifacts
+        run: |
           uv lock --check --no-sources --python 3.12
-          uv run --no-project --python 3.12 python - <<'PYCODE'
-          import tomllib
-          from pathlib import Path
-          project = tomllib.loads(Path("pyproject.toml").read_text())
-          assert not project.get("tool", {}).get("uv", {}).get("sources")
-          lock = tomllib.loads(Path("uv.lock").read_text())
-          versions = {}
-          for package in lock["package"]:
-              source = package["source"]
-              if package["name"] == "millrace-os":
-                  assert source == {"editable": "."}
-              else:
-                  assert source == {"registry": "https://pypi.org/simple"}, source
-              if package["name"] in {"millrace-ai", "millrace-plus", "millrace-os"}:
-                  assert package["name"] not in versions, package["name"]
-                  versions[package["name"]] = package["version"]
-          assert versions == {"millrace-ai": "0.23.3", "millrace-plus": "0.23.5", "millrace-os": "0.23.3"}
-          PYCODE
-          uv sync --frozen --no-editable --extra dev --extra router --python 3.12
+          python3 .github/ci/release_artifact.py upstream
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: '24.20.0'
           package-manager-cache: false
       - name: Verify pinned stock frontend and committed export
-        shell: bash
         run: |
           test "$(node --version)" = "v24.20.0"
           test "$(npm --version)" = "11.19.0"
@@ -64,37 +57,58 @@ jobs:
             node --test --test-concurrency=1 src/preferences.test.ts src/presets.test.ts src/layout.test.ts src/links.test.ts src/requests.test.ts
           )
           npm --prefix frontend run build
-          .venv/bin/python -I scripts/export_dashboard.py --check
-      - name: Verify selected installed identities outside checkout
-        shell: bash
+          python3 -I scripts/export_dashboard.py --check
+      - name: Build distributions once
         run: |
-          python_path="$PWD/.venv/bin/python"
-          cd "$RUNNER_TEMP"
-          env -u PYTHONPATH "$python_path" - <<'PY'
-          import importlib.metadata as m
-          from pathlib import Path
-          import millrace, millrace_plus, millrace_os
-          for name, module, expected in [('millrace-ai', millrace, '0.23.3'), ('millrace-plus', millrace_plus, '0.23.5'), ('millrace-os', millrace_os, '0.23.3')]:
-              assert m.version(name) == expected, name
-              assert 'site-packages' in str(Path(module.__file__).resolve()), module.__file__
-          from millrace_plus.router import require_core
-          require_core()
-          PY
-      - name: Active OS tests and lint
+          inputs="$RUNNER_TEMP/inputs"
+          uv build --force-pep517 --python 3.12 --out-dir "$inputs/dist"
+          rm -f "$inputs/dist/.gitignore"
+          python3 .github/ci/release_artifact.py hashes "$inputs/dist" | tee "$inputs/archives.json"
+      - name: Check source unchanged
+        run: test -z "$(git status --porcelain --untracked-files=all)"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        id: upload
+        with:
+          name: os-inputs-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/inputs/
+          if-no-files-found: error
+
+  linux:
+    needs: prepare
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    outputs:
+      report: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86
+        with:
+          version: 0.13.5
+          checksum: f68d291c75783122dad58ab77def0e13f3233f358731db5d6d7e8715603b928f
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          artifact-ids: ${{ needs.prepare.outputs.inputs }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/inputs
+      - name: Whole suite without the optional MCP profile
+        run: bash .github/ci/lane.sh linux 3.12 "$RUNNER_TEMP/inputs" "$RUNNER_TEMP/reports" "router" tests
+      - name: Verify the installed Core and Plus pair
         run: |
-          env -u PYTHONPATH .venv/bin/python -m pytest -q -o pythonpath= tests
-          .venv/bin/ruff check src tests
-      - name: Build wheel and sdist
-        run: uv build --python 3.12 --force-pep517
-      - name: Verify base installation without router dependencies
-        shell: bash
+          "$RUNNER_TEMP/env-linux/bin/python" -I -c 'from millrace_plus.router import require_core; require_core()'
+      - name: Lint
         run: |
-          uv venv --python 3.12 .ci-base
-          uv pip install --python .ci-base/bin/python dist/millrace_os-0.23.3-py3-none-any.whl
-          python_path="$PWD/.ci-base/bin/python"
-          cd "$RUNNER_TEMP"
-          env -u PYTHONPATH "$python_path" - <<'PY'
-          import importlib.util, tempfile
+          "$RUNNER_TEMP/env-linux/bin/ruff" check src tests .github/ci
+          "$RUNNER_TEMP/env-linux/bin/ruff" format --check .github/ci
+      - name: Verify base installation of both archives without router dependencies
+        run: |
+          for archive in "$RUNNER_TEMP"/inputs/dist/*; do
+            base=$(mktemp -d "$RUNNER_TEMP/base.XXXXXX")
+            uv venv --python 3.12 "$base"
+            uv pip install --python "$base/bin/python" "$archive"
+            "$base/bin/python" -I - "$(python3 .github/ci/release_artifact.py version)" <<'PY'
+          import importlib.util, sys, tempfile
           from pathlib import Path
           assert importlib.util.find_spec('millrace') is None
           assert importlib.util.find_spec('millrace_plus') is None
@@ -105,7 +119,7 @@ jobs:
           with tempfile.TemporaryDirectory() as folder:
               root = Path(folder)
               service = Service(ApplicationConfig(config_dir=root/'config', state_dir=root/'state', credential_path=root/'config/credentials.json'))
-              assert service.app.version == '0.23.3'
+              assert service.app.version == sys.argv[1]
               try:
                   RouterClient({'main': root/'core'}).list_instances('main')
               except RouterUnavailable as error:
@@ -113,14 +127,22 @@ jobs:
               else:
                   raise AssertionError('missing optional router must refuse')
           PY
+          done
       - name: Check source unchanged
-        run: git diff --exit-code
+        run: test -z "$(git status --porcelain --untracked-files=all)"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        id: upload
+        with:
+          name: os-report-linux-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/reports/
+          if-no-files-found: error
 
-  optional-mcp:
-    runs-on: macos-15
-    strategy:
-      matrix:
-        python: ['3.12', '3.13']
+  browser:
+    needs: prepare
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    outputs:
+      report: ${{ steps.upload.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
         with:
@@ -128,17 +150,31 @@ jobs:
       - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86
         with:
           version: 0.13.5
-      - name: Install frozen optional profile
-        run: |
-          uv lock --check --no-sources --python '${{ matrix.python }}'
-          uv sync --frozen --no-editable --extra dev --extra router --extra mcp --python '${{ matrix.python }}'
-      - name: Verify installed SDK transports and base boundaries
-        run: |
-          env -u PYTHONPATH .venv/bin/python -m pytest -q -o pythonpath= tests/mcp tests/foundation/test_packaging.py
-          .venv/bin/ruff check src tests
+          checksum: f68d291c75783122dad58ab77def0e13f3233f358731db5d6d7e8715603b928f
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          artifact-ids: ${{ needs.prepare.outputs.inputs }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/inputs
+      - name: Whole browser suite in the pinned Chromium, without skips
+        run: >-
+          bash .github/ci/lane.sh browser 3.12 "$RUNNER_TEMP/inputs" "$RUNNER_TEMP/reports" "router browser"
+          -o faulthandler_timeout=120 -o faulthandler_exit_on_timeout=true tests/browser
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        id: upload
+        with:
+          name: os-report-browser-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/reports/
+          if-no-files-found: error
 
-  native-process:
+  # The one macOS job: the whole suite with the optional MCP profile, that
+  # profile on its second Python, and native process identity on the base wheel.
+  macos:
+    needs: prepare
     runs-on: macos-15
+    timeout-minutes: 30
+    outputs:
+      report: ${{ steps.upload.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
         with:
@@ -146,37 +182,58 @@ jobs:
       - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86
         with:
           version: 0.13.5
-      - name: Build and install current OS base wheel
-        run: |
-          uv build --wheel --force-pep517 --python 3.12 --out-dir "$RUNNER_TEMP/native-dist"
-          uv venv --python 3.12 "$RUNNER_TEMP/native-env"
-          uv pip install --python "$RUNNER_TEMP/native-env/bin/python" \
-            "$RUNNER_TEMP/native-dist/millrace_os-0.23.3-py3-none-any.whl" pytest==9.0.2
-          shasum -a 256 "$RUNNER_TEMP/native-dist/millrace_os-0.23.3-py3-none-any.whl"
-      - name: Verify six native process identity cases outside checkout
-        shell: bash
-        run: |
-          python_path="$RUNNER_TEMP/native-env/bin/python"
-          cd "$RUNNER_TEMP"
-          "$python_path" - <<'PY'
-          import importlib.metadata as m, importlib.util
-          from pathlib import Path
-          import millrace_os
-          assert m.version('millrace-os') == '0.23.3'
-          assert 'site-packages' in str(Path(millrace_os.__file__).resolve())
-          assert all(importlib.util.find_spec(name) is None for name in ['millrace', 'millrace_plus', 'mcp'])
-          PY
-          "$python_path" -m pytest -q -o pythonpath= \
-            "$GITHUB_WORKSPACE/tests/foundation/test_process.py::test_native_birth_is_stable_and_microsecond_precision" \
-            "$GITHUB_WORKSPACE/tests/foundation/test_process.py::test_refusal_never_signals" \
-            "$GITHUB_WORKSPACE/tests/foundation/test_process.py::test_observation_failure_at_deadline_is_not_exit" \
-            "$GITHUB_WORKSPACE/tests/foundation/test_process.py::test_stop_timeout_is_not_success" \
-            --junitxml="$RUNNER_TEMP/native-process.xml"
-          "$python_path" - <<'PY'
-          import os, xml.etree.ElementTree as ET
-          from pathlib import Path
-          suites = list(ET.parse(Path(os.environ['RUNNER_TEMP']) / 'native-process.xml').iter('testsuite'))
-          counts = {key: sum(int(suite.attrib[key]) for suite in suites) for key in ['tests', 'failures', 'errors', 'skipped']}
-          assert counts == {'tests': 6, 'failures': 0, 'errors': 0, 'skipped': 0}, counts
-          print(counts)
-          PY
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          artifact-ids: ${{ needs.prepare.outputs.inputs }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/inputs
+      - name: Six native process identity cases on the base wheel
+        run: >-
+          bash .github/ci/lane.sh macos-native 3.12 "$RUNNER_TEMP/inputs" "$RUNNER_TEMP/reports" ""
+          tests/foundation/test_process.py::test_native_birth_is_stable_and_microsecond_precision
+          tests/foundation/test_process.py::test_refusal_never_signals
+          tests/foundation/test_process.py::test_observation_failure_at_deadline_is_not_exit
+          tests/foundation/test_process.py::test_stop_timeout_is_not_success
+      - name: Whole suite with the optional MCP profile
+        run: bash .github/ci/lane.sh macos 3.12 "$RUNNER_TEMP/inputs" "$RUNNER_TEMP/reports" "router mcp" tests
+      - name: Optional MCP profile on Python 3.13
+        run: >-
+          bash .github/ci/lane.sh macos-mcp-3.13 3.13 "$RUNNER_TEMP/inputs" "$RUNNER_TEMP/reports" "router mcp"
+          tests/mcp tests/foundation/test_packaging.py
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        id: upload
+        with:
+          name: os-report-macos-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/reports/
+          if-no-files-found: error
+
+  qualification:
+    needs: [prepare, linux, browser, macos]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          artifact-ids: ${{ needs.prepare.outputs.inputs }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/inputs
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          artifact-ids: ${{ needs.linux.outputs.report }},${{ needs.browser.outputs.report }},${{ needs.macos.outputs.report }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/reports
+      - name: Check every lane against the built bytes
+        run: python3 .github/ci/release_artifact.py audit "$RUNNER_TEMP/inputs" "$RUNNER_TEMP/reports"
+      - name: Record release evidence for this candidate and attempt
+        if: needs.prepare.outputs.candidate == 'true'
+        run: python3 .github/ci/release_artifact.py pack "$RUNNER_TEMP/inputs" "$RUNNER_TEMP/reports" "$RUNNER_TEMP/qualified"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: needs.prepare.outputs.candidate == 'true'
+        with:
+          name: qualified-os-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/qualified/
+          if-no-files-found: error
+          retention-days: 30

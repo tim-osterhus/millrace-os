@@ -111,14 +111,6 @@ def test_sdist_includes_tests_and_docs_but_excludes_publication_controls() -> No
     ]
     assert {"docs/**", "tests/**", "uv.lock"} <= set(backend["source-include"])
     assert {"/.github", "/.gitignore"} <= set(backend["source-exclude"])
-    publication = root / ".github/workflows/publish-to-pypi.yml"
-    # Release controls are omitted from the sdist, which must remain testable.
-    if publication.exists():
-        text = publication.read_text()
-        assert "SOURCE_DATE_EPOCH: '1580601600'" in text
-        assert "uv lock --check" in text
-        assert "EXPECTED_WHEEL_SHA256" in text
-        assert "EXPECTED_SDIST_SHA256" in text
 
 
 def test_mcp_is_explicit_optional_and_has_dedicated_schemas() -> None:
