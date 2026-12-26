@@ -30,7 +30,7 @@ For the router operations below, install the router extra:
 python -m pip install 'millrace-os[router]==0.23.4'
 ```
 
-The router extra selects `millrace-plus[router]>=0.23.2,<0.24.0`, which brings in Core. The OS 0.23.4 release pairs Core 0.23.3, Plus 0.23.5, and OS 0.23.4 with the `millrace-router-execution/v2` contract. The base service starts independently of Core and Plus. Router operations require compatible components.
+The router extra selects `millrace-plus[router]>=0.23.2,<0.24.0`, which brings in Core. The OS 0.23.4 release pairs Core 0.23.4, Plus 0.23.6, and OS 0.23.4 with the `millrace-router-execution/v2` contract. The base service starts independently of Core and Plus. Router operations require compatible components.
 
 The optional `mcp` extra provides a foreground bridge for Python 3.12 and 3.13. See [MCP configuration and transports](https://github.com/tim-osterhus/millrace-os/blob/v0.23.4/docs/mcp.md).
 
@@ -72,7 +72,7 @@ millrace-os router request --home main --file saved-request.json
 Install the matching Core, Plus, and OS packages, then run the demo without a model or provider key.
 
 ```bash
-python -m pip install 'millrace-ai==0.23.3' 'millrace-plus==0.23.5' 'millrace-os==0.23.4'
+python -m pip install 'millrace-ai==0.23.4' 'millrace-plus==0.23.6' 'millrace-os==0.23.4'
 millrace demo --no-open --output ./millrace-demo-results
 ```
 

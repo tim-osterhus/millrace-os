@@ -4,7 +4,7 @@ Python 3.12, FastAPI 0.116.1, Pydantic 2.11.9 and uvicorn 0.35.0 are the
 foundation stack for Millrace OS 0.23.4. The base service has no Core or Plus dependency. Install `millrace-os[router]==0.23.4` for the optional public controls.
 The wheel includes OS migration resources and needs no source checkout.
 
-After the exact Core 0.23.3 and Plus 0.23.5 wheels are available on PyPI, refresh
+After the exact Core 0.23.4 and Plus 0.23.6 wheels are available on PyPI, refresh
 `uv.lock` from public PyPI with those upstream versions fixed. The OS project is
 the editable root in the lock. `UPSTREAM` in `.github/ci/release_artifact.py` pins
 both versions and wheel hashes, and CI compares them with the lock and with the

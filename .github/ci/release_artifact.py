@@ -33,12 +33,12 @@ JOBS = ("prepare", "linux", "browser", "macos", "qualification")
 # The exact public dependencies this source is qualified with.
 UPSTREAM = {
     "millrace-ai": (
-        "0.23.3",
-        "0a4eee555953319c09c7bcff044a7640eff3512f49947305544a0a65c9685a8a",
+        "0.23.4",
+        "3f97837755f25658454d1fe416a6868411ba0b8baec6628f48b9d1bec8692238",
     ),
     "millrace-plus": (
-        "0.23.5",
-        "d2fdb03b5c9a4ffdfd626d4e1381d066b727fe8f0302e9a400fb4a6cae246b28",
+        "0.23.6",
+        "896702f63eeba6e8076590b1cf88958b2d16a82e49343f6b6aeddd94564e0f8e",
     ),
 }
 
