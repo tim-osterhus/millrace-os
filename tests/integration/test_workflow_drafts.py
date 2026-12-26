@@ -84,7 +84,7 @@ def test_opt_in_live_progress_and_same_version_stop(
     (workflow / "workflow.json").write_text(files["workflow.json"])
     instance = h.create(workflow, project)
     run = h.start_run(instance, mode="live")["run_id"]
-    h.until(lambda: (project / "started").exists())
+    h.executing(project, instance, run)
     side = h.send(h.request("pause_plane", instance, run, plane="side"))
     assert side["action"] == "paused"
     h.until(

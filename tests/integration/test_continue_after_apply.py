@@ -37,9 +37,9 @@ def continued(router_harness, workflow_files):
     workflow, project = h.flow(wait=True)
     instance = h.create(workflow, project)
     run = h.start_run(instance, mode="live")["run_id"]
-    h.until(lambda: (project / "started").exists())
+    version = h.executing(project, instance, run)["state_version"]
     identity = draft(h, held(workflow_files(wait=True), "first"))
-    body = opt_in_body(instance, run, h.read(instance, run)["state_version"])
+    body = opt_in_body(instance, run, version)
     endpoint = f"/api/v1/router/drafts/{identity}/apply"
     assert h.http.post(endpoint, json=body).status_code == 202
     h.until(lambda: h.read(instance, run)["run_gate"])
@@ -70,12 +70,13 @@ def accepts(state):
 
 
 def running(h, instance, run, node):
-    """Wait until the named node is the one physically executing."""
+    """Wait until Core records the named node's command as physically executing."""
 
     def current():
         state = h.read(instance, run)
-        active = state["inflight_invocations"]
-        return state if active and state["invocations"][-1]["node"] == node else None
+        last = state["invocations"][-1] if state["inflight_invocations"] else None
+        named = last is not None and last["node"] == node and last["pid"] is not None
+        return state if named else None
 
     return h.until(current)
 
@@ -419,8 +420,8 @@ def refusals(state, operation):
 def test_apply_waits_for_another_services_closing_controller(closing):
     owner, editor, begin, reached, leave = closing
     project, instance, run, endpoint, body = begin(wait=True)
-    owner.until(lambda: (project / "started").exists())
-    body["base_state_version"] = owner.read(instance, run)["state_version"]
+    state = owner.executing(project, instance, run)
+    body["base_state_version"] = state["state_version"]
     assert editor.http.post(endpoint, json=body).status_code == 202
     owner.until(lambda: owner.read(instance, run)["run_gate"])
     (project / "release").touch()
@@ -446,7 +447,7 @@ def test_control_refused_by_a_closing_controller_is_replaced(
     client = editor.service.router_client
     clear = client.controller_is_clear
     if waits:
-        owner.until(lambda: (project / "started").exists())
+        owner.executing(project, instance, run)
         # The wait can miss a controller that only just began closing.
         monkeypatch.setattr(client, "controller_is_clear", lambda *a: True)
     else:
@@ -483,8 +484,8 @@ def test_control_refused_by_a_closing_controller_is_replaced(
 def test_repair_replaces_a_refused_submit(closing, monkeypatch):
     owner, editor, begin, reached, leave = closing
     project, instance, run, endpoint, body = begin(wait=True)
-    owner.until(lambda: (project / "started").exists())
-    body["base_state_version"] = owner.read(instance, run)["state_version"]
+    state = owner.executing(project, instance, run)
+    body["base_state_version"] = state["state_version"]
     client = editor.service.router_client
     with monkeypatch.context() as patch:
         patch.setattr(client, "controller_is_clear", lambda *a: True)
@@ -519,7 +520,7 @@ def test_controller_wait_is_bounded(closing, monkeypatch):
 
     owner, editor, begin, reached, leave = closing
     project, instance, run, endpoint, body = begin(wait=True)
-    owner.until(lambda: (project / "started").exists())
+    owner.executing(project, instance, run)
     monkeypatch.setattr(writes, "CONTROLLER_WAIT", 0.2)
     body["base_state_version"] = owner.read(instance, run)["state_version"]
     assert editor.http.post(endpoint, json=body).status_code == 202
@@ -1182,10 +1183,6 @@ def foreign(router_harness, request, monkeypatch):
         [sys.executable, "-c", script, str(h.home), json.dumps(begin), str(project)]
     )
 
-    def recorded():
-        [row] = h.read(instance, run)["invocations"]
-        return row["status"] == "active" and row["pid"] is not None
-
     try:
         h.until(lambda: (project / "started").exists())
         [run] = [row["id"] for row in h.read(instance)["runs"]]
@@ -1203,7 +1200,7 @@ def foreign(router_harness, request, monkeypatch):
                 return state
 
             monkeypatch.setattr(client, "inspect_run", read)
-        h.until(recorded)
+        h.executing(project, instance, run)
         yield h, project, instance, run, other
     finally:
         (project / "release").touch()
@@ -1577,7 +1574,7 @@ def test_shutdown_stops_work_that_outlives_its_command(router_harness, workflow_
     workflow, project = h.flow(wait=True)
     instance = h.create(workflow, project)
     run = h.start_run(instance, mode="live")["run_id"]
-    h.until(lambda: (project / "started").exists())
+    h.executing(project, instance, run)
     files = expanded(workflow_files(wait=True))
     helper = (
         "from pathlib import Path\nimport time\nPath('helping').touch()\n"

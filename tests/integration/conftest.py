@@ -236,6 +236,22 @@ class RouterHarness:
             )
         )
 
+    def executing(self, project, instance, run):
+        """Wait until the waiting command runs and Core has recorded its start.
+
+        The command runs slightly earlier than its record, which still advances
+        the run's state version. Read a version to act on only after this.
+        """
+        self.until(lambda: (project / "started").exists())
+
+        def recorded():
+            state = self.read(instance, run)
+            inflight = state["inflight_invocations"]
+            rows = [r for r in state["invocations"] if r["id"] in inflight]
+            return state if rows and all(r["pid"] is not None for r in rows) else None
+
+        return self.until(recorded)
+
     def settled(self, instance, run, status):
         """Read stable quiescent state after this run's owned calls have joined."""
 
