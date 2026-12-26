@@ -12,8 +12,9 @@ import pytest
 
 from millrace_os.mcp_contracts import MCPConfig
 
-pytest.importorskip("mcp")
-jwt = pytest.importorskip("jwt")
+# This folder is itself importable as `mcp`, so a plain check for that name passes
+# without the SDK. The profile installs both distributions together.
+jwt = pytest.importorskip("jwt", reason="the optional MCP profile is not installed")
 
 
 @pytest.fixture

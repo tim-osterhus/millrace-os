@@ -26,7 +26,7 @@ NATIVE_CASES = {
     (PROCESS, "test_stop_timeout_is_not_success"),
 }
 BROWSER = "the optional browser extra is not installed"
-MCP = "could not import 'mcp'"
+MCP = "the optional MCP profile is not installed"
 TMUX = ("tests.providers.test_tmux_real", "pinned stock tmux is not installed")
 NATIVE = (PROCESS, "native daemon identity is qualified on macOS only")
 
