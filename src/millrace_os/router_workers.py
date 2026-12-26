@@ -714,7 +714,11 @@ class RouterWorkers:
                 states = {}
                 # The holder supervises every process that a command started, also
                 # after the command itself exited.
-                here = self.client.holds_controller(home, instance_id)
+                try:
+                    here = self.client.holds_controller(home, instance_id)
+                except Exception as exc:
+                    unsettled |= read_unsettled(exc, target)
+                    continue
                 # It starts a ready run at once; a paused one only finishes commands.
                 executing = here and (
                     run["status"] != "paused" or bool(run.get("inflight_invocations"))

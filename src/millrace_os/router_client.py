@@ -12,7 +12,7 @@ from contextlib import contextmanager
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
-from .process import holds_lock
+from .process import legacy_holds_controller
 
 __all__ = ["RouterClient", "RouterUnavailable", "request_digest"]
 
@@ -59,7 +59,7 @@ def request_digest(request: dict) -> str:
 
 
 class RouterClient:
-    """Select configured homes and invoke only public Plus facade operations."""
+    """Select configured homes and use Plus controls and Core execution facts."""
 
     def __init__(self, homes: dict[str, Path]) -> None:
         self.homes = dict(homes)
@@ -144,14 +144,19 @@ class RouterClient:
         )
 
     def holds_controller(self, home, instance_id):
-        """Whether a call in this process holds the instance's controller.
-
-        Core has no public answer. The file is its cooperative controller lock;
-        without it this reports False.
-        """
-        state = self.state_home(home) / "instances" / str(instance_id)
-        with self._exclusion:  # a snapshot below holds the same lock for a moment
-            return holds_lock(state / ".controller.lock")
+        """Whether this process hosts the instance's execution controller."""
+        state_home = self.state_home(home)
+        self._control()  # verify the optional execution contract first
+        execution = importlib.import_module("millrace.router.execution")
+        if not hasattr(execution, "holds_controller"):
+            # Older Core cannot distinguish a snapshot from an execution holder.
+            with self._exclusion:
+                return legacy_holds_controller(state_home, instance_id)
+        with self._typed_refusals():
+            held = execution.holds_controller(instance_id, state_home=state_home)
+        if type(held) is not bool:
+            raise RouterUnavailable("router_unavailable")
+        return held
 
     def controller_is_clear(self, home, instance_id, run_id, state_version):
         """Whether no process holds this instance's controller at this version.

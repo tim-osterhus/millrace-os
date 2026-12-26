@@ -79,6 +79,11 @@ def _birth(pid: int) -> str:
     return f"{info.seconds}:{info.microseconds:06d}"
 
 
+def legacy_holds_controller(state_home: Path, instance_id: str) -> bool:
+    """Remove with support for Core releases predating holds_controller."""
+    return holds_lock(state_home / "instances" / instance_id / ".controller.lock")
+
+
 def holds_lock(path: Path) -> bool:
     """Whether this process holds an exclusive `flock` on `path`; unknown is False.
 

@@ -1095,6 +1095,39 @@ def test_generated_run_learned_between_scan_and_final_join_is_paused(router_harn
         assert not holder.is_alive()
 
 
+def test_shutdown_retries_failed_controller_query(router_harness, monkeypatch):
+    import threading
+
+    from millrace.router import execution
+
+    h = router_harness
+    workflow, project = h.flow(wait=True)
+    instance = h.create(workflow, project)
+    run = h.start_run(instance)["run_id"]
+    h.until(lambda: (project / "started").exists())
+    client = h.service.router_client
+    failed = threading.Event()
+
+    def unavailable(*args, **kwargs):
+        failed.set()
+        raise execution.RouterError("unavailable")
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(execution, "holds_controller", unavailable, raising=False)
+            h.service.request_shutdown()
+            assert failed.wait(3)
+            assert not h.service.wait_for_stop(0.1)
+            assert h.service._shutdown_thread.is_alive()
+            assert client.inspect_run("default", instance, run)["status"] == "running"
+        h.until(
+            lambda: client.inspect_run("default", instance, run)["status"] == "paused"
+        )
+    finally:
+        (project / "release").touch()
+    assert h.service.wait_for_stop(5)
+
+
 @pytest.mark.parametrize("read_case", ["unknown_run", "store_read_error"])
 def test_shutdown_survives_public_read_refusal_and_keeps_truth_unsettled(
     router_factory, tmp_path, monkeypatch, read_case

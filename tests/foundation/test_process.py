@@ -113,3 +113,37 @@ def test_only_the_lock_holder_reports_that_it_holds_it(tmp_path) -> None:
             assert not process.holds_lock(path)
     finally:
         child.communicate("\n", timeout=10)
+
+
+def test_controller_query_uses_legacy_probe_only_when_absent(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from millrace_os import router_client
+
+    client = router_client.RouterClient({"main": tmp_path})
+    instance = "a" * 32
+    execution = SimpleNamespace()
+    monkeypatch.setattr(client, "_control", lambda: None)
+    monkeypatch.setitem(sys.modules, "millrace.router.execution", execution)
+    legacy = []
+
+    def old_probe(home, target):
+        assert client._exclusion.locked()
+        legacy.append((home, target))
+        return True
+
+    monkeypatch.setattr(router_client, "legacy_holds_controller", old_probe)
+    assert client.holds_controller("main", instance)
+    assert legacy == [(tmp_path, instance)]
+    legacy.clear()
+
+    def query(target, *, state_home):
+        assert (state_home, target) == (tmp_path, instance)
+        return False
+
+    execution.holds_controller = query
+    assert client.holds_controller("main", instance) is False
+    execution.holds_controller = lambda *a, **kw: "false"
+    with pytest.raises(router_client.RouterUnavailable):
+        client.holds_controller("main", instance)
+    assert not legacy
