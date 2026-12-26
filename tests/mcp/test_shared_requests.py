@@ -354,7 +354,8 @@ def test_create_restart_requires_exact_post_replay(mcp_harness):
     assert missing["access_error"]["code"] == "invalid_arguments"
 
 
-def test_restart_disconnect_keeps_exact_saved_identity(mcp_harness):
+@pytest.mark.parametrize("slow", [False, True], ids=["prompt", "slow_core"])
+def test_restart_disconnect_keeps_exact_saved_identity(mcp_harness, monkeypatch, slow):
     h = mcp_harness
     config = configuration(h)
     request, _ = create_request(h)
@@ -369,10 +370,50 @@ def test_restart_disconnect_keeps_exact_saved_identity(mcp_harness):
     h.settled(instance, started["run_id"], "succeeded")
     h.stop()
     h.start()
-    replay = direct(
-        configuration(h), "millrace_v1_request", {"home": "default", "request": start}
-    )
-    assert replay["os"]["core_receipt"] == started
+
+    # Core answers the replay only when this event allows it. A reply waits a
+    # moment for Core and then returns what is known, so it may have no receipt.
+    core_may_answer = threading.Event()
+    if slow:
+        client = h.service.router_client
+        for name in ("execute_request", "receipt"):
+
+            def held(*args, real=getattr(client, name), **kwargs):
+                assert core_may_answer.wait(20)
+                return real(*args, **kwargs)
+
+            monkeypatch.setattr(client, name, held)
+
+    def replay():
+        observed = direct(
+            configuration(h),
+            "millrace_v1_request",
+            {"home": "default", "request": start},
+        )["os"]
+        assert observed["request_id"] == start["request_id"]
+        assert observed["request_digest"] == started["request_digest"]
+        assert observed["instance_id"] == instance
+        assert observed["run_id"] in {None, started["run_id"]}
+        return observed
+
+    try:
+        first = replay()
+    finally:
+        core_may_answer.set()
+    assert first["core_receipt"] in ([None] if slow else [None, started])
+
+    def returned():
+        [call] = [
+            row["observation"]
+            for row in h.service.router_workers.snapshot()
+            if row["observation"]["request_id"] == start["request_id"]
+        ]
+        return call["phase"] == "call_returned"
+
+    # The replayed call itself has returned: its saved receipt is now due.
+    h.until(returned)
+    assert replay()["core_receipt"] == started
+    assert [row["id"] for row in h.read(instance)["runs"]] == [started["run_id"]]
     read = direct(
         configuration(h),
         "millrace_v1_receipt",

@@ -857,6 +857,22 @@ home, request = pathlib.Path(sys.argv[1]), json.loads(sys.argv[2])
 execute_request(request, state_home=home)
 """
 
+# The same controller on a slow machine: its command is already running, but Core
+# records that start only once the `record` file exists.
+LATE_RECORD = """
+import pathlib, sys, time
+from millrace.router.store import Store
+
+project, recorded = pathlib.Path(sys.argv[3]), Store.active
+
+def active(*args):
+    while not (project / "record").exists():
+        time.sleep(0.01)
+    recorded(*args)
+
+Store.active = active
+"""
+
 
 @pytest.mark.parametrize("operation", ["pause_run", "cancel_run"])
 def test_replayed_stop_never_claims_another_services_run(
@@ -1145,8 +1161,13 @@ def test_shutdown_replaces_a_stop_that_a_closing_controller_refused(closing):
 
 
 @pytest.fixture
-def foreign(router_harness):
-    """Another process executes a run that this service did not start."""
+def foreign(router_harness, request, monkeypatch):
+    """Another process executes a run that this service did not start.
+
+    The run is ready once Core has recorded its started command. The command itself
+    runs a little earlier, and the record still advances the run's state version.
+    """
+    late = getattr(request, "param", None) == "late_record"
     h = router_harness
     workflow, project = h.flow(wait=True)
     instance = h.create(workflow, project)
@@ -1156,12 +1177,33 @@ def foreign(router_harness):
         version=h.read(instance)["state_version"],
         payload={"edit_mode": "live"},
     )
+    script = LATE_RECORD + EXECUTE if late else EXECUTE
     other = subprocess.Popen(
-        [sys.executable, "-c", EXECUTE, str(h.home), json.dumps(begin)]
+        [sys.executable, "-c", script, str(h.home), json.dumps(begin), str(project)]
     )
+
+    def recorded():
+        [row] = h.read(instance, run)["invocations"]
+        return row["status"] == "active" and row["pid"] is not None
+
     try:
         h.until(lambda: (project / "started").exists())
         [run] = [row["id"] for row in h.read(instance)["runs"]]
+        if late:
+            # Core records the start right after the first read of the run, so that
+            # whoever took that read holds a stale state version.
+            client, record = h.service.router_client, project / "record"
+
+            def read(*args, inspect=client.inspect_run):
+                state = inspect(*args)
+                if not record.exists():
+                    record.touch()
+                    version = state["state_version"]
+                    h.until(lambda: inspect(*args)["state_version"] > version)
+                return state
+
+            monkeypatch.setattr(client, "inspect_run", read)
+        h.until(recorded)
         yield h, project, instance, run, other
     finally:
         (project / "release").touch()
@@ -1396,7 +1438,12 @@ def test_resume_handed_over_during_shutdown_is_not_stopped(holder, monkeypatch):
     )
 
 
-@pytest.mark.parametrize("dies", [True, False], ids=["dead", "stalled"])
+@pytest.mark.parametrize(
+    ("foreign", "dies"),
+    [(None, True), (None, False), ("late_record", False)],
+    indirect=["foreign"],
+    ids=["dead", "stalled", "stalled_late_record"],
+)
 def test_apply_pause_behind_a_lost_controller_ends(
     foreign, workflow_files, monkeypatch, dies
 ):
