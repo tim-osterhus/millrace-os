@@ -232,7 +232,7 @@ def is_count(value):
 
 
 def check_lanes(lanes, wheel_sha):
-    """Every lane passed on this exact wheel; the browser lane skipped nothing."""
+    """Every lane passed on this exact wheel, in full and without unlisted skips."""
     require(lanes.keys() == LANES.keys(), "Wrong set of tested lanes")
     for name, row in lanes.items():
         require(
@@ -244,7 +244,8 @@ def check_lanes(lanes, wheel_sha):
         require(
             all(is_count(row[key]) for key in ("cases", "passed", "skipped"))
             and row["passed"] > 0
-            and row["cases"] == row["passed"] + row["skipped"],
+            and row["cases"] == row["passed"] + row["skipped"]
+            and row["cases"] == LANES[name].get("cases", row["cases"]),
             f"Invalid {name} coverage",
         )
         require(

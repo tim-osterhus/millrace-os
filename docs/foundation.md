@@ -20,7 +20,7 @@ unlisted skip or ran against other bytes:
 | --- | --- |
 | `prepare` | Lock and upstream checks, stock frontend rebuild, the one build |
 | `linux` | Whole suite without the MCP profile, lint, base installation of both archives |
-| `browser` | Whole browser suite in the pinned Chromium, zero skips |
+| `browser` | Whole browser suite in the pinned Chromium: the exact case count, zero skips |
 | `macos` | Whole suite with the MCP profile, that profile on Python 3.13, native process identity |
 | `qualification` | Rechecks every lane; on a release branch, packs the qualified archives |
 

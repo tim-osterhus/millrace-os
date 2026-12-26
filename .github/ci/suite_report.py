@@ -31,14 +31,15 @@ TMUX = ("tests.providers.test_tmux_real", "pinned stock tmux is not installed")
 NATIVE = (PROCESS, "native daemon identity is qualified on macOS only")
 
 # Each lane names its files, the modules another lane must run instead, and the
-# remaining skips it may report as (module, reason).
+# remaining skips it may report as (module, reason). `cases` is the exact number of
+# results, including every parameter combination; update it with the tests.
 LANES = {
     "linux": {
         "paths": ("tests",),
         "elsewhere": {"tests.browser": BROWSER, "tests.mcp": MCP},
         "skips": (TMUX, NATIVE),
     },
-    "browser": {"paths": ("tests/browser",)},
+    "browser": {"paths": ("tests/browser",), "cases": 46},
     "macos": {
         "paths": ("tests",),
         "elsewhere": {"tests.browser": BROWSER},
@@ -124,7 +125,7 @@ def check_report(lane, report, root=ROOT):
     require(passed > 0, f"{lane} passed nothing")
     require(
         config.get("cases", passed + skipped) == passed + skipped,
-        f"{lane} ran {passed + skipped} cases",
+        f"{lane} ran {passed + skipped} cases, not {config.get('cases')}",
     )
     return {"cases": passed + skipped, "passed": passed, "skipped": skipped}
 

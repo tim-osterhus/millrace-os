@@ -35,11 +35,11 @@ def lane_reports(wheel_sha):
         name: {
             "lane": name,
             "wheel_sha256": wheel_sha,
-            "cases": 6,
-            "passed": 6,
+            "cases": lane.get("cases", 6),
+            "passed": lane.get("cases", 6),
             "skipped": 0,
         }
-        for name in suite.LANES
+        for name, lane in suite.LANES.items()
     }
 
 
@@ -273,7 +273,8 @@ def test_rejects_missing_and_extra_bundle_files(producer):
     "change,reason",
     [
         (lambda lanes: lanes.pop("browser"), "set of tested lanes"),
-        (lambda lanes: lanes["browser"].update(passed=5, skipped=1), "skipped cases"),
+        (lambda lanes: lanes["browser"].update(passed=45, skipped=1), "skipped cases"),
+        (lambda lanes: lanes["browser"].update(cases=45, passed=45), "coverage"),
         (lambda lanes: lanes["browser"].update(cases=0, passed=0), "coverage"),
         (lambda lanes: lanes["macos"].update(wheel_sha256="3" * 64), "another wheel"),
         (lambda lanes: lanes["linux"].update(lane="macos"), "Invalid linux report"),
@@ -380,8 +381,19 @@ def check(lane, tree, cases):
 
 def test_lane_reports_count_only_complete_suites(tree):
     assert check("macos", tree, MACOS) == {"cases": 4, "passed": 3, "skipped": 1}
-    page = case("tests.browser.test_page", "test_page")
-    assert check("browser", tree, [page]) == {"cases": 1, "passed": 1, "skipped": 0}
+
+
+def test_the_browser_lane_needs_every_parameter_combination(tree, monkeypatch):
+    monkeypatch.setitem(suite.LANES["browser"], "cases", 2)
+    pages = [case("tests.browser.test_page", f"test_page[{key}]") for key in "abc"]
+    assert check("browser", tree, pages[:2]) == {
+        "cases": 2,
+        "passed": 2,
+        "skipped": 0,
+    }
+    for wrong in (pages[:1], pages):
+        with pytest.raises(ValueError, match="browser ran . cases, not 2"):
+            check("browser", tree, wrong)
 
 
 def test_a_missing_browser_never_passes_the_browser_lane(tree):
